@@ -275,6 +275,31 @@ class TestRechercherCode:
         assert result["status"] == "error"
         assert "boom" in result["error"]
 
+    async def test_vigueur_page_two_returns_the_next_slice(self):
+        """page=2 must not silently re-return page 1's results.
+
+        The vigueur branch never calls .paginate() (see the test above), so
+        pagination has to happen client-side on the widened result set;
+        slicing with a page-aware offset (instead of always taking the
+        first page_size items) is what actually makes page=2 differ.
+        """
+        with patch(
+            "legifrance_mcp.src.tools.rechercher_code_tool.Code"
+        ) as mock_code_cls:
+            builder = mock_code_cls.return_value.search.return_value.in_code.return_value.with_formatter.return_value.with_legal_status.return_value
+            items = [MagicMock() for _ in range(25)]
+            builder.text.return_value.execute.return_value = items
+            with patch(
+                "legifrance_mcp.src.tools.rechercher_code_tool.format_results",
+                return_value="formatted",
+            ) as mock_format:
+                result = await rechercher_code(
+                    search="x", code_name="Code civil", page=2, page_size=20
+                )
+        shown = mock_format.call_args.args[0]
+        assert shown == items[20:25]
+        assert result["status"] == "success"
+
     async def test_defaults_to_vigueur_only_results(self):
         with patch(
             "legifrance_mcp.src.tools.rechercher_code_tool.Code"

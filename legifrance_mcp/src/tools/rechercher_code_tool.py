@@ -150,7 +150,8 @@ async def rechercher_code(
         # throttled call can't freeze the HTTP transport (issue #48).
         results = await run_in_threadpool(builder.execute)
         if uniquement_en_vigueur:
-            results = list(results or [])[:effective_page_size]
+            start = ((effective_page or 1) - 1) * effective_page_size
+            results = list(results or [])[start : start + effective_page_size]
 
         if not results:
             # Issue #86: actionable guidance instead of a bare dead end --

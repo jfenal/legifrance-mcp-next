@@ -111,7 +111,16 @@ class TokenInfoIntrospector(TokenIntrospector):
         return {"active": False, **data}
 
     def introspect(self, token: str) -> Dict[str, Any]:
-        """Validate the token via tokeninfo and return a normalized payload."""
+        """Validate the token via tokeninfo and return a normalized payload.
+
+        The access token travels as a query parameter (``?access_token=``):
+        this mirrors the handful of real "tokeninfo"-style endpoints this
+        mode targets (e.g. Google's), which only accept GET and do not
+        offer an RFC 7662 POST alternative. Query strings commonly end up
+        in web-server/proxy access logs and Referer headers, so any proxy
+        or load balancer placed in front of ``url`` must be configured to
+        not log, or to redact, this query parameter.
+        """
         try:
             response = httpx.get(
                 self.url,

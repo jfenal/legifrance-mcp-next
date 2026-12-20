@@ -11,7 +11,9 @@ from legifrance_mcp.src.oauth.service import (
     base64url_encode,
     cleanup_storage,
     generate_random_string,
+    hash_client_secret,
     initialize_storage,
+    verify_client_secret,
     verify_code_challenge,
 )
 from legifrance_mcp.src.storage.storage_service import StorageService
@@ -172,7 +174,7 @@ class TestClientManagement:
         mock_storage = AsyncMock()
         mock_storage.get_client.return_value = {
             "id": "client123",
-            "secret": "secret123",
+            "secret": hash_client_secret("secret123"),
             "name": "Test Client",
         }
 
@@ -199,7 +201,7 @@ class TestClientManagement:
         mock_storage = AsyncMock()
         mock_storage.get_client.return_value = {
             "id": "client123",
-            "secret": "correct_secret",
+            "secret": hash_client_secret("correct_secret"),
             "name": "Test Client",
         }
 
@@ -247,7 +249,7 @@ class TestClientManagement:
         storage = AsyncMock()
         storage.get_client.return_value = {
             "id": "client123",
-            "secret": "secret123",
+            "secret": hash_client_secret("secret123"),
         }
         service = OAuthService(storage)
 
@@ -255,9 +257,13 @@ class TestClientManagement:
             "legifrance_mcp.src.oauth.service.hmac.compare_digest",
             return_value=True,
         ) as mock_compare:
-            result = await service.validate_client("client123", "secret123")
+            # A deliberately wrong secret still "succeeds" because
+            # compare_digest is patched to always return True: this proves
+            # the comparison actually goes through it rather than, say, a
+            # plain `==`.
+            result = await service.validate_client("client123", "wrong_secret")
             assert result is not None
-            mock_compare.assert_called_once_with("secret123", "secret123")
+            mock_compare.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_resolve_client_lookup_without_secret(self):
@@ -308,10 +314,16 @@ class TestClientManagement:
 
     @pytest.mark.asyncio
     async def test_register_client_existing(self):
-        """Test registering an existing client."""
+        """Re-registering an existing client rotates its secret.
+
+        Storage's ON CONFLICT DO UPDATE path keeps the existing client_id
+        but stores the hash of the freshly generated secret; the service
+        must return that new plaintext secret, never the old one (which,
+        being hashed at rest, it cannot recover anyway).
+        """
         existing_row = {
             "id": "existing123",
-            "secret": "existing_secret",
+            "secret": hash_client_secret("old_secret_now_invalid"),
             "name": "Test Client",
             "redirect_uris": ["http://localhost:3000/callback"],
             "grant_types": ["authorization_code"],
@@ -321,17 +333,25 @@ class TestClientManagement:
         }
 
         mock_storage = AsyncMock()
-        # Storage's ON CONFLICT path returns the winning (pre-existing) row.
         mock_storage.register_client.return_value = existing_row
 
         service = OAuthService(mock_storage)
-        result = await service.register_client(
-            "Test Client", ["http://localhost:3000/callback"]
-        )
+        with patch(
+            "legifrance_mcp.src.oauth.service.generate_random_string"
+        ) as mock_gen:
+            mock_gen.side_effect = ["new_client_id", "new_secret"]
+
+            result = await service.register_client(
+                "Test Client", ["http://localhost:3000/callback"]
+            )
 
         assert result["client_id"] == "existing123"
-        assert result["client_secret"] == "existing_secret"
+        assert result["client_secret"] == "new_secret"
         assert result["client_id_issued_at"] == 1234567890
+        # What storage actually persisted is a hash, not the plaintext.
+        persisted_secret = mock_storage.register_client.call_args[0][0]["secret"]
+        assert persisted_secret != "new_secret"
+        assert verify_client_secret("new_secret", persisted_secret)
 
     @pytest.mark.asyncio
     async def test_register_client_storage_failure(self):
@@ -630,7 +650,7 @@ class TestOAuthServiceIntegration:
         # Setup storage responses
         mock_storage.get_client.return_value = {
             "id": "client123",
-            "secret": "secret123",
+            "secret": hash_client_secret("secret123"),
             "name": "Test Client",
         }
         mock_storage.register_client.return_value = {
@@ -855,14 +875,16 @@ class TestOAuthServiceEdgeCases:
 
     @pytest.mark.asyncio
     async def test_register_client_returns_existing(self):
-        """Test that an existing client is returned instead of creating a new one.
+        """Re-registering an existing client_id rotates its secret.
 
-        The deduplication happens atomically in storage (ON CONFLICT);
-        the service simply returns whichever row storage gives back.
+        The deduplication happens atomically in storage (ON CONFLICT DO
+        UPDATE), preserving client_id but replacing the stored secret
+        hash; the service returns the freshly generated plaintext secret,
+        never a previous one (which it cannot recover from the hash).
         """
         existing_row = {
             "id": "existing_client_id",
-            "secret": "existing_secret",
+            "secret": hash_client_secret("old_secret_now_invalid"),
             "name": "Test Client",
             "redirect_uris": ["http://localhost:3000/callback"],
             "grant_types": ["authorization_code"],
@@ -881,7 +903,9 @@ class TestOAuthServiceEdgeCases:
         )
 
         assert result["client_id"] == "existing_client_id"
-        assert result["client_secret"] == "existing_secret"
+        assert result["client_secret"] != "old_secret_now_invalid"
+        persisted_secret = mock_storage.register_client.call_args[0][0]["secret"]
+        assert verify_client_secret(result["client_secret"], persisted_secret)
 
     @pytest.mark.asyncio
     async def test_store_idp_refresh_token_storage_error(self):

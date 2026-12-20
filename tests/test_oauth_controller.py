@@ -2364,6 +2364,50 @@ class TestCursorCompatibilityMode:
 
     @patch("legifrance_mcp.src.oauth.controller.settings")
     @pytest.mark.asyncio
+    async def test_cursor_mode_still_authenticates_a_presented_client_id(
+        self, mock_settings
+    ):
+        """Cursor mode only relaxes the 'client_id is mandatory' requirement.
+
+        A client_id/secret that IS presented must still be validated, even
+        with COMPATIBLE_WITH_CURSOR=True -- otherwise the flag would let any
+        caller skip client authentication just by claiming Cursor mode is on.
+        """
+        mock_settings.COMPATIBLE_WITH_CURSOR = True
+
+        from legifrance_mcp.src.oauth.models import AuthorizationCodeTokenRequest
+
+        token_request = AuthorizationCodeTokenRequest(
+            grant_type="authorization_code",
+            code="valid_code",
+            client_id="some_client",
+            client_secret="wrong_secret",
+            redirect_uri="http://localhost:3000/callback",
+            code_verifier="test_verifier",
+        )
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.consume_authorization_code.return_value = {
+            "client_id": "some_client",
+            "redirect_uri": "http://localhost:3000/callback",
+            "code_challenge": "test_challenge",
+            "scope": "read",
+        }
+        oauth_service.validate_client.return_value = None
+
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_authorization_code_grant(
+                token_request, oauth_service
+            )
+
+        assert exc_info.value.status_code == 400
+        assert _detail(exc_info.value)["error"] == "invalid_client"
+        oauth_service.validate_client.assert_called_once_with(
+            "some_client", "wrong_secret"
+        )
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
     async def test_cursor_mode_skips_client_validation_refresh(self, mock_settings):
         """Refresh grant: no client validation, but the IdP exchange still happens."""
         mock_settings.COMPATIBLE_WITH_CURSOR = True

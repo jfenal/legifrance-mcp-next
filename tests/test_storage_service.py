@@ -1020,11 +1020,11 @@ class TestStorageServiceIntegrityAndPurge:
 
     @pytest.mark.asyncio
     async def test_register_client_success(self):
-        """INSERT ... ON CONFLICT DO NOTHING RETURNING yields the new row."""
+        """INSERT ... ON CONFLICT DO UPDATE ... RETURNING yields the row."""
         service, mock_conn = self._service_with_pool()
         mock_conn.fetchrow.return_value = {
             "client_id": "client123",
-            "client_secret": "secret123",
+            "client_secret": "hashed-secret",
             "client_name": "Test Client",
             "redirect_uris": '["http://localhost:3000/callback"]',
             "grant_types": '["authorization_code"]',
@@ -1035,7 +1035,7 @@ class TestStorageServiceIntegrityAndPurge:
 
         client_data = {
             "id": "client123",
-            "secret": "secret123",
+            "secret": "hashed-secret",
             "name": "Test Client",
             "redirect_uris": ["http://localhost:3000/callback"],
             "grant_types": ["authorization_code"],
@@ -1048,20 +1048,26 @@ class TestStorageServiceIntegrityAndPurge:
         assert result is not None
         assert result["id"] == "client123"
         assert result["redirect_uris"] == ["http://localhost:3000/callback"]
-        # One statement: insert-or-return, no separate check-then-insert.
+        # One statement: insert-or-rotate, no separate check-then-insert.
         assert mock_conn.fetchrow.call_count == 1
         sql = mock_conn.fetchrow.call_args[0][0]
         assert "ON CONFLICT" in sql
-        assert "DO NOTHING" in sql
+        assert "DO UPDATE" in sql
         assert "RETURNING" in sql
 
     @pytest.mark.asyncio
-    async def test_register_client_race_falls_back_to_existing_row(self):
-        """Losing the UNIQUE race re-fetches the winning row."""
+    async def test_register_client_conflict_rotates_existing_row(self):
+        """Re-registering the same name + redirect URIs rotates that row's secret.
+
+        The UPSERT resolves a name/redirect-URI collision in one round
+        trip (no check-then-insert race, no separate re-fetch): the
+        existing client_id is kept but client_secret is overwritten with
+        the newly generated one.
+        """
         service, mock_conn = self._service_with_pool()
-        winning_row = {
-            "client_id": "winner123",
-            "client_secret": "secret",
+        updated_row = {
+            "client_id": "existing123",
+            "client_secret": "new-hashed-secret",
             "client_name": "Test Client",
             "redirect_uris": '["http://localhost:3000/callback"]',
             "grant_types": '["authorization_code"]',
@@ -1069,14 +1075,12 @@ class TestStorageServiceIntegrityAndPurge:
             "scope": "read",
             "created_at": datetime.now(timezone.utc),
         }
-        # First fetchrow: the INSERT ... RETURNING hits the conflict and
-        # returns nothing; second: the SELECT finds the winning row.
-        mock_conn.fetchrow.side_effect = [None, winning_row]
+        mock_conn.fetchrow.return_value = updated_row
 
         result = await service.register_client(
             {
-                "id": "loser123",
-                "secret": "secret",
+                "id": "new123",
+                "secret": "new-hashed-secret",
                 "name": "Test Client",
                 "redirect_uris": ["http://localhost:3000/callback"],
                 "grant_types": ["authorization_code"],
@@ -1086,14 +1090,15 @@ class TestStorageServiceIntegrityAndPurge:
         )
 
         assert result is not None
-        assert result["id"] == "winner123"
-        assert mock_conn.fetchrow.call_count == 2
+        assert result["id"] == "existing123"
+        assert result["secret"] == "new-hashed-secret"
+        assert mock_conn.fetchrow.call_count == 1
 
     @pytest.mark.asyncio
     async def test_register_client_returns_none_when_row_missing(self):
-        """If neither the insert nor the fallback finds a row, report failure."""
+        """If the upsert statement itself yields no row, report failure."""
         service, mock_conn = self._service_with_pool()
-        mock_conn.fetchrow.side_effect = [None, None]
+        mock_conn.fetchrow.return_value = None
 
         result = await service.register_client(
             {

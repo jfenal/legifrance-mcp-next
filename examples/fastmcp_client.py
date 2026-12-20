@@ -61,25 +61,20 @@ class FastMCPClient:
             for tool in tools:
                 print(f"   - {tool.name}: {tool.description}")
 
-            # Test multiply_numbers
-            print("\n--- multiply_numbers ---")
-            result = await client.call_tool("multiply_numbers", {"a": 15, "b": 7})
-            print(f"   15 * 7 = {result}")
-
-            # Test generate_code_review_prompt
-            print("\n--- generate_code_review_prompt ---")
+            # Test rechercher_code
+            print("\n--- rechercher_code ---")
             result = await client.call_tool(
-                "generate_code_review_prompt",
-                {"code": "def add(a, b): return a + b", "language": "python"},
+                "rechercher_code",
+                {"search": "pacte civil de solidarité", "code_name": "Code civil"},
             )
             print(f"   Result: {result}")
 
-            # Test get_redhat_logo
-            print("\n--- get_redhat_logo ---")
-            result = await client.call_tool("get_redhat_logo", {})
-            # The logo returns base64 data; just confirm it worked
-            print(f"   Result type: {type(result)}")
-            print("   Logo data received successfully")
+            # Test get_article
+            print("\n--- get_article ---")
+            result = await client.call_tool(
+                "get_article", {"code_name": "Code civil", "num": "515-1"}
+            )
+            print(f"   Result: {result}")
 
         except Exception as e:
             print(f"   Error accessing tools: {e}")

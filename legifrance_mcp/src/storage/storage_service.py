@@ -356,11 +356,15 @@ class StorageService:
     ) -> Optional[Dict[str, Any]]:
         """Register a client atomically.
 
-        Insert-or-return-existing in a single statement: a concurrent
-        registration of the same client name + redirect URIs hits the
-        UNIQUE constraint, does nothing, and re-fetches the winning row
-        instead of failing with a swallowed constraint violation. Returns
-        the stored (or pre-existing) client row, or None on failure.
+        Upsert in a single statement: a repeat registration of the same
+        client name + redirect URIs hits the UNIQUE constraint and rotates
+        the existing row's secret (and grant/response types/scope) instead
+        of either failing or re-disclosing a previously issued secret --
+        ``client_secret`` is stored hashed (see
+        :func:`legifrance_mcp.src.oauth.service.hash_client_secret`), so a
+        plaintext secret can only ever be handed back once, at the moment
+        it is generated. The existing ``client_id`` is preserved. Returns
+        the stored client row, or None on failure.
         """
         try:
             if not self.pool:
@@ -374,7 +378,11 @@ class StorageService:
                     INSERT INTO oauth_clients
                     (client_id, client_secret, client_name, redirect_uris, grant_types, response_types, scope)
                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                    ON CONFLICT (client_name, redirect_uris) DO NOTHING
+                    ON CONFLICT (client_name, redirect_uris) DO UPDATE SET
+                        client_secret = EXCLUDED.client_secret,
+                        grant_types = EXCLUDED.grant_types,
+                        response_types = EXCLUDED.response_types,
+                        scope = EXCLUDED.scope
                     RETURNING client_id, client_secret, client_name, redirect_uris,
                               grant_types, response_types, scope, created_at
                 """,
@@ -386,19 +394,6 @@ class StorageService:
                     json.dumps(client_data["response_types"]),
                     client_data["scope"],
                 )
-
-                if row is None:
-                    # Lost a registration race; fetch the row that won.
-                    row = await conn.fetchrow(
-                        """
-                        SELECT client_id, client_secret, client_name, redirect_uris,
-                               grant_types, response_types, scope, created_at
-                        FROM oauth_clients
-                        WHERE client_name = $1 AND redirect_uris = $2
-                    """,
-                        client_data["name"],
-                        canonical_uris,
-                    )
 
                 if row is None:
                     return None

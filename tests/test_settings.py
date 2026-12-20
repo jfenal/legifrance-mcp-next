@@ -270,6 +270,31 @@ class TestValidateConfig:
         ):
             validate_config(settings)
 
+    def test_external_browser_auth_on_non_loopback_host_rejected(self):
+        """USE_EXTERNAL_BROWSER_AUTH refuses a non-loopback MCP_HOST.
+
+        This mode caches one browser-obtained OAuth token process-wide and
+        auto-attaches it to every caller's requests -- safe only for a
+        single local developer, never for a server reachable from the
+        network.
+        """
+        settings = Settings(USE_EXTERNAL_BROWSER_AUTH=True, MCP_HOST="0.0.0.0")
+        with pytest.raises(
+            ValueError,
+            match="USE_EXTERNAL_BROWSER_AUTH=True requires MCP_HOST to be",
+        ):
+            validate_config(settings)
+
+    def test_external_browser_auth_on_loopback_host_passes(self):
+        """USE_EXTERNAL_BROWSER_AUTH is fine when MCP_HOST stays loopback."""
+        settings = Settings(USE_EXTERNAL_BROWSER_AUTH=True, MCP_HOST="127.0.0.1")
+        validate_config(settings)  # Should not raise
+
+    def test_external_browser_auth_disabled_allows_any_host(self):
+        """A non-loopback MCP_HOST is fine when the local-dev auth mode is off."""
+        settings = Settings(USE_EXTERNAL_BROWSER_AUTH=False, MCP_HOST="0.0.0.0")
+        validate_config(settings)  # Should not raise
+
     def test_wildcard_origins_with_credentials_rejected(self):
         """Wildcard origins + credentials is rejected per the CORS spec (#32)."""
         settings = Settings(CORS_ORIGINS=["*"], CORS_CREDENTIALS=True)

@@ -375,16 +375,12 @@ async def handle_authorization_code_grant(
             },
         )
 
-    # Validate client credentials
-    if not settings.COMPATIBLE_WITH_CURSOR:
-        if token_request.client_id is None:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "invalid_client",
-                    "error_description": "Client ID is required",
-                },
-            )
+    # Validate client credentials. Cursor compatibility mode only relaxes
+    # the requirement that a client identify itself at all (Cursor's OAuth2
+    # client never sends client_id/client_secret): a client_id presented
+    # under Cursor mode is still authenticated, so the relaxation cannot be
+    # used to bypass a client_secret check for a client that does send one.
+    if token_request.client_id is not None:
         client = await oauth_service.validate_client(
             token_request.client_id, token_request.client_secret
         )
@@ -396,6 +392,14 @@ async def handle_authorization_code_grant(
                     "error_description": "Invalid client credentials",
                 },
             )
+    elif not settings.COMPATIBLE_WITH_CURSOR:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_client",
+                "error_description": "Client ID is required",
+            },
+        )
 
     # Bind the code to the client it was issued to (RFC 6749 §4.1.3): a
     # valid code presented by a different client is rejected. When the
@@ -424,8 +428,14 @@ async def handle_authorization_code_grant(
             },
         )
 
+    # Verify PKCE. code_verifier is a mandatory field on the request model
+    # even in Cursor compatibility mode (Cursor sends one, just not one
+    # that corresponds to a real PKCE challenge), so this cannot be
+    # tightened the way the client-authentication check above was: Cursor's
+    # flow does not do PKCE at all. COMPATIBLE_WITH_CURSOR is therefore a
+    # deliberately reduced-security mode -- see docs/authentication.md --
+    # and must only be enabled for trusted/local deployments.
     if not settings.COMPATIBLE_WITH_CURSOR:
-        # Verify PKCE
         if not verify_code_challenge(
             token_request.code_verifier, code_data["code_challenge"]
         ):
@@ -484,16 +494,10 @@ async def handle_refresh_token_grant_pydantic(
             },
         )
 
-    # Validate client credentials (only if not in Cursor compatibility mode)
-    if not settings.COMPATIBLE_WITH_CURSOR:
-        if token_request.client_id is None:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "invalid_client",
-                    "error_description": "Client ID is required",
-                },
-            )
+    # Validate client credentials. Cursor compatibility mode only relaxes
+    # the requirement that a client identify itself at all; a client_id
+    # presented under Cursor mode is still authenticated.
+    if token_request.client_id is not None:
         client = await oauth_service.validate_client(
             token_request.client_id, token_request.client_secret
         )
@@ -505,6 +509,14 @@ async def handle_refresh_token_grant_pydantic(
                     "error_description": "Invalid client credentials",
                 },
             )
+    elif not settings.COMPATIBLE_WITH_CURSOR:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_client",
+                "error_description": "Client ID is required",
+            },
+        )
 
     # Bind the refresh token to the client it was issued to (RFC 6749 §6):
     # presenting it from a different client is rejected. Skipped when the
@@ -601,16 +613,10 @@ async def handle_client_credentials_grant_pydantic(
     token_request: ClientCredentialsTokenRequest, oauth_service: OAuthService
 ) -> Dict[str, Any]:
     """Handle client credentials grant with Pydantic validation."""
-    # Validate client credentials (only if not in Cursor compatibility mode)
-    if not settings.COMPATIBLE_WITH_CURSOR:
-        if token_request.client_id is None:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "invalid_client",
-                    "error_description": "Client ID is required",
-                },
-            )
+    # Validate client credentials. Cursor compatibility mode only relaxes
+    # the requirement that a client identify itself at all; a client_id
+    # presented under Cursor mode is still authenticated.
+    if token_request.client_id is not None:
         client = await oauth_service.validate_client(
             token_request.client_id, token_request.client_secret
         )
@@ -622,6 +628,14 @@ async def handle_client_credentials_grant_pydantic(
                     "error_description": "Invalid client credentials",
                 },
             )
+    elif not settings.COMPATIBLE_WITH_CURSOR:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_client",
+                "error_description": "Client ID is required",
+            },
+        )
 
     # Generate access token for client credentials flow
     return {

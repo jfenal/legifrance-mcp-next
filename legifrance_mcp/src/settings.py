@@ -505,6 +505,23 @@ def validate_config(settings: Settings) -> None:
             "Set explicit origins in CORS_ORIGINS or disable CORS_CREDENTIALS."
         )
 
+    # USE_EXTERNAL_BROWSER_AUTH caches one browser-obtained OAuth token
+    # process-wide (LocalDevelopmentAuthorizationMiddleware) and auto-attaches
+    # it to every subsequent tools/call request, regardless of caller. That is
+    # only safe for a single local developer talking to their own server, so
+    # refuse to start if the server would actually be reachable from beyond
+    # localhost with this mode on.
+    loopback_hosts = {"localhost", "127.0.0.1", "::1"}
+    if settings.USE_EXTERNAL_BROWSER_AUTH and settings.MCP_HOST not in loopback_hosts:
+        raise ValueError(
+            "USE_EXTERNAL_BROWSER_AUTH=True requires MCP_HOST to be localhost/"
+            f"127.0.0.1/::1 (got {settings.MCP_HOST!r}): this mode shares one "
+            "cached OAuth token across every caller and must never be exposed "
+            "beyond a single local developer's machine. Set MCP_HOST to a "
+            "loopback address, or disable USE_EXTERNAL_BROWSER_AUTH and use "
+            "production auth instead."
+        )
+
     # Warn (don't fail) when Légifrance/Judilibre credentials are missing:
     # the server starts fine, but the PISTE/Judilibre tools would fail
     # lazily at call time with a generic error.

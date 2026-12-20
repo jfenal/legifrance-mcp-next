@@ -39,6 +39,46 @@ def base64url_encode(data: bytes) -> str:
     return encoded.rstrip("=")
 
 
+_CLIENT_SECRET_HASH_ALGORITHM = "sha256"
+_CLIENT_SECRET_HASH_ITERATIONS = 390_000
+
+
+def hash_client_secret(secret: str) -> str:
+    """Hash a client secret for storage (salted PBKDF2-HMAC-SHA256).
+
+    Client secrets must never be persisted in a form an attacker with
+    read access to the database could reuse directly. The format is
+    ``pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>``, self-describing
+    so the iteration count can be raised later without invalidating
+    secrets hashed under a lower one.
+    """
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        _CLIENT_SECRET_HASH_ALGORITHM,
+        secret.encode("utf-8"),
+        salt,
+        _CLIENT_SECRET_HASH_ITERATIONS,
+    )
+    return f"pbkdf2_sha256${_CLIENT_SECRET_HASH_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_client_secret(secret: str, stored: str) -> bool:
+    """Verify a client secret against its stored PBKDF2 hash, constant-time."""
+    try:
+        algorithm, iterations, salt_hex, digest_hex = stored.split("$")
+        if algorithm != "pbkdf2_sha256":
+            return False
+        candidate = hashlib.pbkdf2_hmac(
+            _CLIENT_SECRET_HASH_ALGORITHM,
+            secret.encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            int(iterations),
+        )
+        return hmac.compare_digest(candidate, bytes.fromhex(digest_hex))
+    except (ValueError, AttributeError):
+        return False
+
+
 def verify_code_challenge(
     code_verifier: Optional[str], code_challenge: Optional[str]
 ) -> bool:
@@ -117,7 +157,7 @@ class OAuthService:
             # (None) or mismatched secret must NOT authenticate.
             if client_secret is None:
                 return None
-            if not hmac.compare_digest(str(stored_secret), str(client_secret)):
+            if not verify_client_secret(client_secret, str(stored_secret)):
                 return None
 
         return client
@@ -185,14 +225,19 @@ class OAuthService:
         """Register a new OAuth client.
 
         If a client with the same name and redirect URIs already exists,
-        returns the existing client credentials instead of creating a new
-        one. The insert-or-fetch is a single atomic statement in storage,
-        so two concurrent registrations of the same client resolve to one
-        winner instead of a check-then-insert race.
+        its secret is rotated and returned rather than re-disclosing (or
+        reusing) a previous one: only the PBKDF2 hash of a client secret
+        is ever persisted (see :func:`hash_client_secret`), so a
+        previously issued plaintext secret cannot be recovered to return
+        it again. The insert-or-rotate is a single atomic statement in
+        storage, so two concurrent registrations of the same client
+        resolve to one winner instead of a check-then-insert race.
         """
+        client_id = generate_random_string(16)
+        plaintext_secret = generate_random_string(32)
         client_data = {
-            "id": generate_random_string(16),
-            "secret": generate_random_string(32),
+            "id": client_id,
+            "secret": hash_client_secret(plaintext_secret),
             "name": client_name,
             "redirect_uris": redirect_uris,
             "grant_types": grant_types or ["authorization_code", "refresh_token"],
@@ -213,12 +258,12 @@ class OAuthService:
             )
         else:
             logger.info(
-                f"Returning existing client for name '{client_name}': {row['id']}"
+                f"Rotated secret for existing client '{client_name}': {row['id']}"
             )
 
         return {
             "client_id": row["id"],
-            "client_secret": row["secret"],
+            "client_secret": plaintext_secret,
             "client_name": row["name"],
             "redirect_uris": row["redirect_uris"],
             "grant_types": row["grant_types"],
