@@ -4,13 +4,15 @@ import asyncio
 import importlib.metadata
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 from starlette.responses import Response
+from starlette.routing import Mount
 
 from legifrance_mcp.src import api as api_module
 from legifrance_mcp.src.api import (
@@ -31,8 +33,8 @@ class TestAPI:
     def test_app_creation(self):
         """Test that the FastAPI app is created successfully."""
         # Assert
-        assert app is not None
-        assert hasattr(app, "routes")
+        assert isinstance(app, FastAPI)
+        assert len(app.routes) > 0
 
     def test_health_endpoint(self):
         """Test the health check endpoint."""
@@ -64,7 +66,10 @@ class TestAPI:
         required_keys = ["status", "service", "transport_protocol", "version"]
         for key in required_keys:
             assert key in data
-            assert data[key] is not None
+        assert data["status"] == "healthy"
+        assert data["service"] == "legifrance-mcp"
+        assert isinstance(data["transport_protocol"], str)
+        assert isinstance(data["version"], str)
 
     def test_health_endpoint_content_type(self):
         """Test that health endpoint returns correct content type."""
@@ -97,12 +102,14 @@ class TestAPI:
             assert data["transport_protocol"] == protocol
 
     def test_app_mounts_mcp_app(self):
-        """Test that the app mounts the MCP application."""
-        # Assert
-        # The app should have routes mounted from the MCP app
-        # Since we're mocking the app, we'll just verify the app exists
-        assert app is not None
-        assert hasattr(app, "routes")
+        """Test that the app mounts the MCP application at '/'."""
+        # Assert: the MCP app is mounted as a sub-application, not just that
+        # some FastAPI instance exists.
+        mounts = [route for route in app.routes if isinstance(route, Mount)]
+        assert mounts, "expected the MCP app to be mounted on the FastAPI app"
+        assert any(mount.app is api_module.mcp_app for mount in mounts), (
+            "mounted sub-application should be the MCP app"
+        )
 
     def test_app_lifespan(self):
         """Test that the app has a lifespan configured."""
@@ -149,7 +156,7 @@ class TestAPI:
         # This test ensures that the API module can be imported without errors
         import legifrance_mcp.src.api
 
-        assert legifrance_mcp.src.api.app is not None
+        assert isinstance(legifrance_mcp.src.api.app, FastAPI)
 
     def test_server_initialization(self):
         """Test that the server is properly initialized."""
@@ -172,7 +179,11 @@ class TestAPI:
         api.py's FastAPI/Request/Response names to Mocks for the rest of
         the test session and silently corrupted later tests.
         """
+        # mcp_app is a Starlette ASGI app selected by MCP_TRANSPORT_PROTOCOL at
+        # import time; assert it is a real callable app rather than a bare None.
         assert api_module.mcp_app is not None
+        assert callable(api_module.mcp_app)
+        assert hasattr(api_module.mcp_app, "router")
 
 
 class TestGetHost:
@@ -480,7 +491,12 @@ class TestAuthorizationMiddleware:
             mock_settings.ENABLE_AUTH = True
             beat_task = asyncio.create_task(heartbeat())
             result = await middleware.dispatch(mock_request, mock_call_next)
+            # Cancel *and await* the heartbeat so it is torn down cleanly; a
+            # bare .cancel() leaves the task pending and can emit "Task was
+            # destroyed but it is pending" warnings under load.
             beat_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await beat_task
 
         assert result == "next_response"
         start = events.index("verify_start")
@@ -810,6 +826,38 @@ class TestGetHostExceptionHandling:
             result = get_host()
 
         assert result == "http://localhost:5001"
+
+
+class TestGetSessionSecret:
+    """Direct unit tests for _get_session_secret's security validation."""
+
+    def test_raises_in_production_without_secret(self):
+        """SESSION_SECRET must be explicitly configured in production; the
+        raise is asserted directly rather than only via a startup smoke test."""
+        with patch("legifrance_mcp.src.api.settings") as mock_settings:
+            mock_settings.SESSION_SECRET = ""
+            mock_settings.ENVIRONMENT = "production"
+            with pytest.raises(
+                ValueError, match="SESSION_SECRET must be explicitly set"
+            ):
+                api_module._get_session_secret()
+
+    def test_returns_configured_secret_in_production(self):
+        with patch("legifrance_mcp.src.api.settings") as mock_settings:
+            mock_settings.SESSION_SECRET = "configured-secret"
+            mock_settings.ENVIRONMENT = "production"
+            assert api_module._get_session_secret() == "configured-secret"
+
+    def test_generates_ephemeral_secret_in_development(self):
+        """Outside production a missing secret falls back to a generated
+        ephemeral key rather than raising."""
+        with patch("legifrance_mcp.src.api.settings") as mock_settings:
+            mock_settings.SESSION_SECRET = ""
+            mock_settings.ENVIRONMENT = "development"
+            secret = api_module._get_session_secret()
+
+        assert isinstance(secret, str)
+        assert len(secret) > 0
 
 
 class TestWellKnownEndpoints:
