@@ -518,6 +518,20 @@ class TestRefreshTokenManagement:
         mock_storage.delete_refresh_token.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_rotate_refresh_token_already_consumed(self):
+        """The delete result gates rotation: a lost race returns False."""
+        mock_storage = AsyncMock()
+        mock_storage.store_refresh_token.return_value = True
+        mock_storage.delete_refresh_token.return_value = False
+
+        service = OAuthService(mock_storage)
+        result = await service.rotate_refresh_token(
+            "old_token", "client123", "new_token"
+        )
+
+        assert result is False
+
+    @pytest.mark.asyncio
     async def test_revoke_token_without_hint_deletes_both_rows(self):
         """Without a hint, both the refresh and access rows are deleted."""
         mock_storage = AsyncMock()
