@@ -3,8 +3,7 @@
 import asyncio
 import importlib.metadata
 import threading
-import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -464,22 +463,26 @@ class TestAuthorizationMiddleware:
         mock_request.headers = {"authorization": "Bearer good-token"}
         mock_call_next = AsyncMock(return_value="next_response")
 
-        events: list[str] = []
         main_thread = threading.main_thread()
+        # The worker parks here until the test has confirmed the event loop stayed
+        # responsive, so the wait is event-driven rather than a guessed sleep.
+        # loop_responsive is set by a task that only runs if the loop is free while
+        # introspection is blocked in the worker thread.
+        verify_release = threading.Event()
+        loop_responsive = asyncio.Event()
 
         def slow_verify(auth_header):
-            # If introspection were called directly on the event loop thread,
-            # this assert fires (and the sleep below would freeze the loop).
+            # If introspection ran on the event-loop thread this fires; the loop
+            # could then never run heartbeat(), so the wait below would time out.
             assert threading.current_thread() is not main_thread
-            events.append("verify_start")
-            time.sleep(0.15)
-            events.append("verify_end")
+            verify_release.wait(timeout=5)
             return {"active": True}
 
         async def heartbeat():
-            while True:
-                await asyncio.sleep(0.02)
-                events.append("beat")
+            # Being scheduled at all proves the event loop is still running tasks
+            # while introspection is blocked in the worker thread.
+            await asyncio.sleep(0)
+            loop_responsive.set()
 
         with (
             patch("legifrance_mcp.src.api.settings") as mock_settings,
@@ -490,21 +493,20 @@ class TestAuthorizationMiddleware:
         ):
             mock_settings.ENABLE_AUTH = True
             beat_task = asyncio.create_task(heartbeat())
-            result = await middleware.dispatch(mock_request, mock_call_next)
-            # Cancel *and await* the heartbeat so it is torn down cleanly; a
-            # bare .cancel() leaves the task pending and can emit "Task was
-            # destroyed but it is pending" warnings under load.
-            beat_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await beat_task
+            dispatch_task = asyncio.create_task(
+                middleware.dispatch(mock_request, mock_call_next)
+            )
+            try:
+                # A blocked event loop would never run heartbeat(), so this wait
+                # times out and the test fails; a responsive loop sets the event and
+                # we proceed. The finally releases the worker and reaps both tasks
+                # whether we pass or time out, so no thread/task is left pending.
+                await asyncio.wait_for(loop_responsive.wait(), timeout=5)
+            finally:
+                verify_release.set()
+                await asyncio.gather(beat_task, dispatch_task, return_exceptions=True)
 
-        assert result == "next_response"
-        start = events.index("verify_start")
-        end = events.index("verify_end")
-        assert "beat" in events[start:end], (
-            "the event loop was blocked during introspection -- the "
-            "synchronous verify must run in a worker thread"
-        )
+        assert dispatch_task.result() == "next_response"
 
 
 class TestLocalDevelopmentAuthorizationMiddleware:
