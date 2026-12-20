@@ -28,18 +28,18 @@ classifiers = [
 ]
 dependencies = [
     "fastmcp==2.14.2",
-    "httpx==0.28.1",
-    "pydantic==2.11.7",
-    "pydantic-settings==2.10.1",
-    "structlog==25.4.0",
-    "python-dotenv==1.1.1",
+    "httpx==0.29.0",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "structlog==26.1.0",
+    "python-dotenv==1.2.4",
     "fastapi==0.116.0",
     "uvicorn==0.58.0",
     "asyncpg==0.32.0",
-    "psycopg==3.2.3",
+    "psycopg==3.3.10",
     "itsdangerous==2.2.0",
     "requests-oauthlib==2.0.0",
-    "platformdirs==4.14.8",
+    "platformdirs==4.16.0",
     # Tracks https://github.com/pylegifrance/pylegifrance/pull/79 (direct
     # PISTE auth, Judilibre support, several bug fixes) -- switch to a
     # released version of upstream pylegifrance once that PR lands.
@@ -52,14 +52,14 @@ dev = [
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
-    "ruff==0.12.2",
+    "ruff==0.17.8",
     "basedpyright==1.40.2",
-    "pre-commit==4.2.0",
-    "httpx==0.28.1",
+    "pre-commit==4.7.0",
+    "httpx==0.29.0",
     "langchain-google-genai==2.1.8",
     "langchain_mcp_adapters==0.1.8",
     "langgraph==0.5.4",
-    "bandit==1.9.3",
+    "bandit==1.9.4",
     "pydocstyle==6.3.0",
 ]
 

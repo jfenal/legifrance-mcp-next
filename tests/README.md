@@ -49,6 +49,7 @@ pytest tests/test_container.py -v
 ```python
 # tests/test_tools.py - Add your tool tests here
 
+
 def test_your_new_tool():
     """Test your domain-specific tool."""
     # Test successful execution
@@ -65,6 +66,7 @@ def test_your_new_tool():
 ### **Testing Tool Registration:**
 ```python
 # tests/test_mcp.py - Verify tools are registered
+
 
 def test_your_tool_registration(mcp_server):
     """Verify your tool is properly registered."""

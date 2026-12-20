@@ -156,8 +156,7 @@ Issues are automatically labeled by type. You can also add:
 
 Required for all public functions and methods:
 ```python
-async def my_tool(param: str, count: int = 1) -> Dict[str, Any]:
-    ...
+async def my_tool(param: str, count: int = 1) -> Dict[str, Any]: ...
 ```
 
 ### Documentation
@@ -194,6 +193,7 @@ async def my_tool(param: str) -> Dict[str, Any]:
 
    logger = get_python_logger()
 
+
    async def your_tool_function(param: str) -> Dict[str, Any]:
        """Your tool description."""
        try:
@@ -208,6 +208,7 @@ async def my_tool(param: str) -> Dict[str, Any]:
    ```python
    from legifrance_mcp.src.tools.your_tool import your_tool_function
 
+
    def _register_mcp_tools(self) -> None:
        # ... existing registrations ...
        self.mcp.tool()(your_tool_function)
@@ -218,6 +219,7 @@ async def my_tool(param: str) -> Dict[str, Any]:
    # tests/test_your_tool.py
    import pytest
    from legifrance_mcp.src.tools.your_tool import your_tool_function
+
 
    @pytest.mark.asyncio
    async def test_your_tool_success():

@@ -112,7 +112,7 @@ def _register_mcp_tools(self) -> None:
     self.mcp.tool()(multiply_numbers)
     self.mcp.tool()(generate_code_review_prompt)
     self.mcp.tool()(get_redhat_logo)
-    self.mcp.tool()(greet_user)          # <-- new
+    self.mcp.tool()(greet_user)  # <-- new
 ```
 
 **Why `self.mcp.tool()(fn)`?** FastMCP's `tool()` returns a decorator. Calling it with the function as the argument is equivalent to `@mcp.tool()` but lets you register functions imported from other modules without modifying them.
