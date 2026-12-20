@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Mount
@@ -24,6 +25,7 @@ from legifrance_mcp.src.api import (
     well_known_oauth_authorization_server,
     well_known_oauth_protected_resource,
 )
+from legifrance_mcp.src.mcp import LegifranceMCPServer
 
 
 class TestAPI:
@@ -110,11 +112,33 @@ class TestAPI:
             "mounted sub-application should be the MCP app"
         )
 
-    def test_app_lifespan(self):
-        """Test that the app has a lifespan configured."""
-        # Assert
-        assert hasattr(app, "router")
-        # The lifespan should be configured through the MCP app
+    @pytest.mark.asyncio
+    async def test_app_lifespan(self):
+        """The app must be constructed with the module lifespan: entering the
+        app's own lifespan context has to run api.lifespan (which drives the
+        MCP app's lifespan), not FastAPI's default no-op (issue #70)."""
+        entered = False
+
+        @asynccontextmanager
+        async def tracking_mcp_lifespan(app):
+            nonlocal entered
+            entered = True
+            yield
+
+        with (
+            patch("legifrance_mcp.src.api.settings") as mock_settings,
+            patch("legifrance_mcp.src.api.mcp_app") as mock_mcp_app,
+            patch(
+                "legifrance_mcp.src.oauth.service.cleanup_storage",
+                new_callable=AsyncMock,
+            ),
+        ):
+            mock_settings.ENABLE_AUTH = False
+            mock_mcp_app.lifespan = tracking_mcp_lifespan
+            async with app.router.lifespan_context(app):
+                pass
+
+        assert entered, "the FastAPI app's lifespan context did not reach api.lifespan"
 
     def test_health_endpoint_methods(self):
         """Test that health endpoint only accepts GET method."""
@@ -158,13 +182,14 @@ class TestAPI:
         assert isinstance(legifrance_mcp.src.api.app, FastAPI)
 
     def test_server_initialization(self):
-        """Test that the server is properly initialized."""
+        """Test that the server is properly initialized (issue #70: assert
+        concrete types, not mere existence)."""
         # Arrange & Act
         from legifrance_mcp.src.api import server
 
         # Assert
-        assert server is not None
-        assert hasattr(server, "mcp")
+        assert isinstance(server, LegifranceMCPServer)
+        assert isinstance(server.mcp, FastMCP)
 
     def test_transport_protocol_configuration(self):
         """Test that mcp_app is selected based on MCP_TRANSPORT_PROTOCOL at import time.

@@ -16,12 +16,16 @@ Il repose sur [FastMCP](https://gofastmcp.com/) et l'architecture "tools-first" 
 | --- | --- |
 | `rechercher_code` | Recherche dans les codes juridiques français (ex: Code civil, Code du travail) |
 | `get_article` | Récupération directe de la version en vigueur d'un article (code + numéro déjà connus) |
+| `lister_articles` | Énumération des articles d'un code en un seul appel (table des matières), avec filtre optionnel par préfixe de section (ex: `R318`) |
+| `rechercher_dans_plusieurs_codes` | Recherche la même requête dans plusieurs codes à la fois (liste explicite ou ensemble prédéfini de 10 codes majeurs) pour découvrir où se trouve une notion |
 | `rechercher_dans_texte_legal` | Recherche d'articles dans les textes légaux (lois, ordonnances, décrets, arrêtés) |
 | `rechercher_jurisprudence_judiciaire` | Recherche dans la jurisprudence judiciaire (fonds JURI de Légifrance : Cour de cassation, cours d'appel) |
 | `rechercher_jurisprudence_administrative` | Recherche dans la jurisprudence administrative (fonds CETAT de Légifrance : Conseil d'État, cours administratives d'appel, tribunaux administratifs) |
 | `rechercher_jurisprudence_judilibre` | Recherche de décisions de justice via l'API Judilibre (Cour de cassation, juridictions du fond) |
 | `get_text_history` | Historique des modifications (créations, modifications, abrogations d'articles) d'un texte légal |
 | `legifrance_feedback` | Signalement de friction mécanique dans l'usage des outils (journalisation locale uniquement, jamais soumis automatiquement) |
+
+> **Note — paramètre `champ` de `rechercher_code`** : `"ALL"` (défaut) cherche dans tous les champs — titre **et** contenu des articles ; `"TITLE"` ne cherche que dans les titres/intitulés, donc un terme courant présent dans le corps d'un article n'y sera pas trouvé (relancer sans `champ` ou avec `"ALL"`) ; `"TABLE"` couvre les tables des matières et index ; `"ARTICLE"` le contenu textuel seul ; `"NUM_ARTICLE"` un numéro d'article exact (ex. `"L123-4"`).
 
 ## Prérequis
 

@@ -13,6 +13,7 @@ from starlette.concurrency import run_in_threadpool
 
 from legifrance_mcp.src.legifrance_client import (
     clamp_page_size,
+    empty_search_guidance,
     err,
     format_results,
     get_judilibre_client,
@@ -111,10 +112,36 @@ async def rechercher_jurisprudence_judilibre(
         )
 
         if not results:
+            # Issue #86: actionable guidance instead of a bare dead end --
+            # retry hints for the filters actually in play, term variants,
+            # and redirects to the two Légifrance case-law bases.
+            retry: list[str] = [
+                "Élargir les termes : moins de mots-clés ou termes plus généraux."
+            ]
+            if jurisdiction is not None:
+                retry.append(
+                    "Retirer le filtre jurisdiction pour élargir la recherche."
+                )
+            if chamber is not None:
+                retry.append("Retirer le filtre chamber pour élargir la recherche.")
+            if date_start is not None or date_end is not None:
+                retry.append("Élargir la plage de dates (date_start/date_end).")
             return ok(
                 "rechercher_jurisprudence_judilibre",
                 "Aucun résultat.",
-                "Aucune décision trouvée pour cette recherche.",
+                empty_search_guidance(
+                    "Aucune décision trouvée pour cette recherche.",
+                    search=search,
+                    retry=retry,
+                    redirects=[
+                        "rechercher_jurisprudence_judiciaire (base JURI, décisions "
+                        "judiciaires)",
+                        "rechercher_jurisprudence_administrative (base CETAT, "
+                        "contentieux administratif)",
+                        "rechercher_dans_texte_legal (si vous cherchez un texte "
+                        "de loi plutôt qu'une décision)",
+                    ],
+                ),
             )
 
         return ok(

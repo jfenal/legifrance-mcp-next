@@ -106,13 +106,11 @@ class TestServer:
             assert hasattr(server, "_register_mcp_tools")
 
     def test_server_mcp_instance(self):
-        """Test that server has a valid FastMCP instance."""
-        with (
-            patch("legifrance_mcp.src.mcp.FastMCP"),
-        ):
+        """Test that server wires its FastMCP instance under the expected name."""
+        with patch("legifrance_mcp.src.mcp.FastMCP") as mock_fastmcp:
             server = LegifranceMCPServer()
-            assert server.mcp is not None
-            assert hasattr(server.mcp, "tool")
+        mock_fastmcp.assert_called_once_with("legifrance")
+        assert server.mcp is mock_fastmcp.return_value
 
     def test_transport_protocol_configuration(self):
         """Test transport protocol configuration."""
@@ -130,49 +128,15 @@ class TestServer:
             # Assert
             assert settings.MCP_TRANSPORT_PROTOCOL == "streamable-http"
 
-    def test_health_endpoint(self):
-        """Test health endpoint functionality."""
-        # Arrange
-        with patch("legifrance_mcp.src.api.app") as mock_app:
-            mock_app.routes = [Mock(path="/health")]
-
-            # Act
-            from legifrance_mcp.src.api import app
-
-            # Assert
-            assert app is not None
-            assert hasattr(app, "routes")
-            # Skip the actual HTTP test since we're mocking the app
-            # The actual HTTP test would require a properly configured app
-
-
-class TestAPI:
-    """Test API functionality."""
-
-    def test_health_endpoint(self):
-        """Test health endpoint functionality."""
-        # Arrange
-        with patch("legifrance_mcp.src.api.app") as mock_app:
-            mock_app.routes = [Mock(path="/health")]
-
-            # Act
-            from legifrance_mcp.src.api import app
-
-            # Assert
-            assert app is not None
-            assert hasattr(app, "routes")
-            # Skip the actual HTTP test since we're mocking the app
-            # The actual HTTP test would require a properly configured app
-
 
 class TestMain:
     """Test main module functionality."""
 
     def test_main_module_import(self):
-        """Test that main module can be imported."""
+        """Test that main module can be imported and is the expected module."""
         import legifrance_mcp.src.main as main
 
-        assert main is not None
+        assert main.__name__ == "legifrance_mcp.src.main"
 
     def test_main_functions_exist(self):
         """Test that main functions exist."""
@@ -182,13 +146,6 @@ class TestMain:
         assert hasattr(main, "run")
         assert hasattr(main, "validate_config")
         assert hasattr(main, "handle_startup_error")
-
-    def test_main_module_syntax(self):
-        """Test that main module has valid syntax."""
-        # This test ensures the module can be parsed without syntax errors
-
-        # If we get here, the module has valid syntax
-        assert True
 
 
 class TestIntegration:
