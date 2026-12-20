@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import SecretStr
+from pylegifrance.models.code.enum import TypeChampCode
 
 from legifrance_mcp.src.tools.get_article_tool import get_article
 from legifrance_mcp.src.tools.get_text_history_tool import (
@@ -119,6 +120,35 @@ class TestRechercherCode:
                 search="1240", code_name="Code civil", champ="NUM_ARTICLE"
             )
         builder.article_number.assert_called_once_with("1240")
+
+    async def test_champ_is_folded_case_insensitively(self):
+        """Issue #49: champ matching is case/accent-insensitive, like
+        code_name/type_recherche elsewhere -- "title" resolves to TITLE."""
+        with patch(
+            "legifrance_mcp.src.tools.rechercher_code_tool.Code"
+        ) as mock_code_cls:
+            builder = mock_code_cls.return_value.search.return_value.in_code.return_value.with_formatter.return_value.with_legal_status.return_value
+            builder.text.return_value.execute.return_value = []
+            await rechercher_code(search="x", code_name="Code civil", champ="title")
+        assert builder.text.call_args.kwargs["in_field"] == TypeChampCode.TITLE
+
+    async def test_page_size_hint_shown_for_paginated_results(self):
+        """Issue #53: format_results now receives page_size, so the
+        other-pages hint appears for rechercher_code too."""
+        article = MagicMock()
+        article.content = "Contenu de l'article."
+        with patch(
+            "legifrance_mcp.src.tools.rechercher_code_tool.Code"
+        ) as mock_code_cls:
+            builder = mock_code_cls.return_value.search.return_value.in_code.return_value.with_formatter.return_value.with_legal_status.return_value
+            builder.text.return_value.paginate.return_value.execute.return_value = [
+                article
+            ] * 12
+            result = await rechercher_code(
+                search="x", code_name="Code civil", page_size=20
+            )
+        assert "page 1 affichée" in result["result"]
+        assert "d'autres pages peuvent exister" in result["result"]
 
     async def test_largest_page_uses_max_page_size(self):
         with patch(
@@ -308,6 +338,18 @@ class TestRechercherTexteLegal:
         assert query.text_id == "78-17"
         assert query.champ.value == "NUM_ARTICLE"
 
+    async def test_champ_is_folded_case_insensitively(self):
+        """Issue #49: "num_article" resolves to the canonical NUM_ARTICLE
+        value instead of being rejected by a case-sensitive allowlist."""
+        with patch(
+            "legifrance_mcp.src.tools.rechercher_texte_legal_tool.Loda"
+        ) as mock_loda_cls:
+            mock_loda_cls.return_value.search.return_value = []
+            await rechercher_dans_texte_legal(search="x", champ="num_article")
+
+        query = mock_loda_cls.return_value.search.call_args.args[0]
+        assert query.champ.value == "NUM_ARTICLE"
+
 
 class TestRechercherJurisprudenceJudiciaire:
     async def test_no_results_returns_explicit_message(self):
@@ -341,6 +383,60 @@ class TestRechercherJurisprudenceJudiciaire:
 
         query = mock_juri_cls.return_value.search.call_args.args[0]
         assert query.page_size == 20
+
+    async def test_default_page_size_is_max_page_size(self):
+        """Issue #47: the JURI model default (5) silently truncated the
+        first page; a plain search now requests the largest page."""
+        with patch("legifrance_mcp.src.legifrance_client.JuriAPI") as mock_juri_cls:
+            mock_juri_cls.return_value.search.return_value = []
+            await rechercher_jurisprudence_judiciaire(search="x")
+
+        query = mock_juri_cls.return_value.search.call_args.args[0]
+        assert query.page_size == 20
+
+    async def test_default_search_notes_other_pages_exist(self):
+        """Issue #47: with the default page size, >10 results now carry the
+        hidden-results page hint (previously unreachable)."""
+        decision = MagicMock()
+        decision.to_markdown.return_value = "## Décision\n\nRésumé"
+        with patch("legifrance_mcp.src.legifrance_client.JuriAPI") as mock_juri_cls:
+            mock_juri_cls.return_value.search.return_value = [decision] * 12
+            result = await rechercher_jurisprudence_judiciaire(search="x")
+        assert "12 résultat" in result["message"]
+        assert "page 1 affichée" in result["result"]
+        assert "d'autres pages peuvent exister" in result["result"]
+
+    async def test_invalid_sort_is_rejected_with_valid_values(self):
+        """Issue #50: no raw pydantic error -- actionable rejection."""
+        with patch("legifrance_mcp.src.legifrance_client.JuriAPI") as mock_juri_cls:
+            result = await rechercher_jurisprudence_judiciaire(
+                search="x", sort="BOGUS_SORT"
+            )
+        assert result["status"] == "error"
+        assert "BOGUS_SORT" in result["error"]
+        assert "PERTINENCE" in result["message"]
+        mock_juri_cls.return_value.search.assert_not_called()
+
+    async def test_invalid_champ_is_rejected_with_valid_values(self):
+        with patch("legifrance_mcp.src.legifrance_client.JuriAPI") as mock_juri_cls:
+            result = await rechercher_jurisprudence_judiciaire(
+                search="x", champ="BOGUS_CHAMP"
+            )
+        assert result["status"] == "error"
+        assert "BOGUS_CHAMP" in result["error"]
+        assert "NUM_ARTICLE" in result["message"]
+        mock_juri_cls.return_value.search.assert_not_called()
+
+    async def test_sort_and_champ_are_folded_to_canonical_values(self):
+        """Issues #49/#50: case/accent-insensitive matching, like code_name."""
+        with patch("legifrance_mcp.src.legifrance_client.JuriAPI") as mock_juri_cls:
+            mock_juri_cls.return_value.search.return_value = []
+            await rechercher_jurisprudence_judiciaire(
+                search="x", sort="date_desc", champ="num_affaire"
+            )
+        query = mock_juri_cls.return_value.search.call_args.args[0]
+        assert query.sort.value == "DATE_DESC"
+        assert query.field.value == "NUM_AFFAIRE"
 
     async def test_proximite_is_forwarded_as_proximity(self):
         with patch("legifrance_mcp.src.legifrance_client.JuriAPI") as mock_juri_cls:
@@ -688,12 +784,16 @@ class TestGetTextHistory:
         with pytest.raises(RuntimeError, match="boom"):
             _resolve_loda_text(loda, "78-17")
 
-    def test_resolve_loda_text_returns_none_when_matched_id_is_none(self):
+    def test_resolve_loda_text_raises_when_matched_id_is_none(self):
+        """Issue #55: a single match without an id is an unresolvable text,
+        not "Aucun résultat" -- raise so the caller can retry with a direct
+        LEGITEXT/JORFTEXT identifier."""
         loda = MagicMock()
         loda.fetch.return_value = None
         loda.search.return_value = [MagicMock(id=None)]
 
-        assert _resolve_loda_text(loda, "78-17") is None
+        with pytest.raises(ValueError, match="absent du résultat"):
+            _resolve_loda_text(loda, "78-17")
 
     def test_resolve_loda_text_falls_through_when_first_fetch_raises(self):
         """text_id not matching the LEGITEXT/JORFTEXT shape .fetch() expects

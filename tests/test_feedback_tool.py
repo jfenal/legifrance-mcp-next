@@ -65,6 +65,23 @@ class TestSanitizeForSubmission:
         assert "rechercher_jurisprudence_judilibre" in sanitized["action_sequence"][0]
         assert redacted is False
 
+    def test_preserves_every_registered_tool_name(self):
+        """Issue #52: _KNOWN_TOOL_NAMES is now derived from
+        redaction.TOOL_NAMES, so every registered tool survives --
+        get_article and rechercher_jurisprudence_administrative were
+        previously missing (the latter is >20 chars, so it got mangled to
+        [redacted-id] by the long-token rule)."""
+        from legifrance_mcp.utils.redaction import TOOL_NAMES
+
+        for name in TOOL_NAMES:
+            entry = {
+                "action_sequence": [f"called {name}"],
+                "outcome": "no friction observed",
+            }
+            sanitized, redacted = sanitize_for_submission(entry)
+            assert name in sanitized["action_sequence"][0]
+            assert redacted is False
+
 
 class TestLegifranceReportDiscovery:
     async def test_logs_locally_and_returns_success(self, tmp_path):

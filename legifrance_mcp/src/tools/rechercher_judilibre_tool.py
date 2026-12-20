@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from pylegifrance.fonds.judilibre import JudilibreAPI
+from starlette.concurrency import run_in_threadpool
 
 from legifrance_mcp.src.legifrance_client import (
     clamp_page_size,
@@ -49,7 +50,7 @@ async def rechercher_jurisprudence_judilibre(
     DISPLAY_NAME=Recherche de jurisprudence (Judilibre)
     USECASE=Trouver des décisions de justice via Judilibre (Cour de cassation et juridictions du fond), en complément de rechercher_jurisprudence_judiciaire
     INSTRUCTIONS=1. Fournir les termes de recherche, 2. Filtrer par juridiction/chambre/dates si besoin
-    INPUT_DESCRIPTION=search (termes, requis et non vide), jurisdiction (liste de juridictions), chamber (liste de chambres), date_start/date_end (YYYY-MM-DD, date_start antérieur à date_end), page_size (max 20)
+    INPUT_DESCRIPTION=search (termes, requis et non vide), jurisdiction (liste de juridictions), chamber (liste de chambres), date_start/date_end (YYYY-MM-DD, date_start antérieur à date_end), page_size (max 20 ; l'outil ne renvoie que la première page de résultats et n'expose pas de navigation entre pages)
     OUTPUT_DESCRIPTION=Dictionnaire avec status, décisions formatées en Markdown, et message
     EXAMPLES=rechercher_jurisprudence_judilibre("licenciement sans cause réelle et sérieuse")
     PREREQUISITES=La variable d'environnement JUDILIBRE_API_KEY doit être configurée
@@ -103,7 +104,11 @@ async def rechercher_jurisprudence_judilibre(
         if page_size is not None:
             kwargs["page_size"] = clamp_page_size(page_size)
 
-        results = JudilibreAPI(client).search(search.strip(), **kwargs)
+        # Blocking network I/O + rate-limit sleeps off the event loop so a
+        # throttled call can't freeze the HTTP transport (issue #48).
+        results = await run_in_threadpool(
+            JudilibreAPI(client).search, search.strip(), **kwargs
+        )
 
         if not results:
             return ok(

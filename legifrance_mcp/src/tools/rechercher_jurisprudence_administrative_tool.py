@@ -14,6 +14,8 @@ distinct CETAT corpus.
 
 from typing import Any, Dict, List, Optional
 
+from starlette.concurrency import run_in_threadpool
+
 from legifrance_mcp.src.legifrance_client import search_juri
 from legifrance_mcp.utils.pylogger import get_python_logger
 
@@ -48,7 +50,11 @@ async def rechercher_jurisprudence_administrative(
     Returns:
         Dict[str, Any]: status, décisions formatées en Markdown, et message.
     """
-    return search_juri(
+    # The whole search body (validation + blocking network I/O + rate-limit
+    # sleeps) runs in a worker thread so a throttled call can't freeze the
+    # event loop under the HTTP transport (issue #48).
+    return await run_in_threadpool(
+        search_juri,
         fond="CETAT",
         operation="rechercher_jurisprudence_administrative",
         arguments={

@@ -23,26 +23,20 @@ from typing import Any, Dict, List, Optional, cast
 from legifrance_mcp.src.settings import settings
 from legifrance_mcp.utils.log_paths import base_log_dir
 from legifrance_mcp.utils.pylogger import get_python_logger
-from legifrance_mcp.utils.redaction import redact
+from legifrance_mcp.utils.redaction import TOOL_NAMES, redact
 
 logger = get_python_logger()
 
 LOG_DIR = base_log_dir()
 FEEDBACK_LOG_PATH = LOG_DIR / "tool-discovery-feedback.jsonl"
 
-# This project has a small, fixed set of real tool names (unlike
-# google-workspace-mcp's larger, registry-based surface), so they're just
-# listed directly here rather than read from a shared tool registry.
-_KNOWN_TOOL_NAMES = frozenset(
-    {
-        "rechercher_code",
-        "rechercher_dans_texte_legal",
-        "rechercher_jurisprudence_judiciaire",
-        "rechercher_jurisprudence_judilibre",
-        "get_text_history",
-        "legifrance_feedback",
-    }
-)
+# Derived from the shared redaction allowlist rather than listed
+# separately, so adding a tool to the server's surface can't silently
+# drift out of feedback preservation (issue #52: get_article and
+# rechercher_jurisprudence_administrative were missing here, and the
+# latter -- >20 chars -- got mangled to [redacted-id] by the long-token
+# rule whenever feedback mentioned it).
+_KNOWN_TOOL_NAMES = TOOL_NAMES
 
 JsonDict = Dict[str, Any]
 
