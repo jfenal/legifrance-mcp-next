@@ -219,8 +219,7 @@ legifrance-mcp/
 │   ├── test_tools.py            # Tool unit tests
 │   └── test_utils.py            # Utility tests
 ├── examples/                     # Client examples
-│   ├── fastmcp_client.py        # FastMCP client example
-│   └── langgraph_client.py      # LangGraph client example
+│   └── fastmcp_client.py        # FastMCP client example
 ├── deployment/                   # Deployment configurations
 │   └── openshift/               # OpenShift manifests
 ├── .github/                      # GitHub configuration

@@ -56,9 +56,6 @@ dev = [
     "basedpyright==1.40.2",
     "pre-commit==4.7.0",
     "httpx==0.29.0",
-    "langchain-google-genai==2.1.8",
-    "langchain_mcp_adapters==0.1.8",
-    "langgraph==0.5.4",
     "bandit==1.9.4",
     "pydocstyle==6.3.0",
 ]

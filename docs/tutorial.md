@@ -198,6 +198,6 @@ If using one of the [example clients](../examples/), the `greet_user` tool will 
 |---|---|
 | Full architecture and tool patterns | [Architecture](architecture.md) |
 | Async tools, OAuth, storage | [Development Guide](development.md) |
-| Client examples (FastMCP, LangGraph) | [Examples](../examples/) |
+| Client examples (FastMCP) | [Examples](../examples/) |
 | Tool documentation format reference | [Tools README](../legifrance_mcp/src/tools/README.md) |
 | Container and OpenShift deployment | [Deployment](deployment.md) |

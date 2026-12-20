@@ -5,7 +5,6 @@ Ready-to-use client examples for connecting to your MCP server with different fr
 ## 📁 **Client Examples**
 
 - `fastmcp_client.py` - Direct FastMCP client connection
-- `langgraph_client.py` - LangGraph integration with tool orchestration
 
 ## 🚀 **Quick Start**
 
@@ -20,23 +19,12 @@ python examples/fastmcp_client.py
 
 **Use case**: Direct tool testing, simple integrations, debugging
 
-### **2. LangGraph Client (Advanced)**
-```bash
-# Install dependencies
-uv pip install langgraph httpx
-
-# Run the example
-python examples/langgraph_client.py
-```
-
-**Use case**: Complex workflows, agent orchestration, production systems
-
 ## 🔧 **Configuration**
 
 **Update connection settings for your deployment:**
 
 ```python
-# Both files - update these URLs
+# Update this URL
 server_url = "http://localhost:5001"  # Local development
 # server_url = "http://0.0.0.0:4001"          # Custom port
 # server_url = "https://your-mcp.apps.cluster.com"  # Production OpenShift
@@ -50,13 +38,6 @@ server_url = "http://localhost:5001"  # Local development
 - ✅ Direct tool execution
 - ✅ Error handling
 - ✅ Response parsing
-
-### **LangGraph Client:**
-- ✅ Agent workflow orchestration
-- ✅ Multi-tool coordination
-- ✅ State management
-- ✅ Complex business logic
-- ✅ Production-ready patterns
 
 ## 🎯 **Customization for Your Domain**
 
@@ -85,11 +66,9 @@ curl http://localhost:5001/health
 
 # Run client examples to verify tool integration
 python examples/fastmcp_client.py
-python examples/langgraph_client.py
 ```
 
 ## 📚 **Learn More**
 
 - **FastMCP**: Simple, direct MCP connections
-- **LangGraph**: Advanced agent workflows and orchestration
 - **MCP Protocol**: https://modelcontextprotocol.io/
