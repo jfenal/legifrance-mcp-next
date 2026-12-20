@@ -1,87 +1,16 @@
-"""Basic tests for the Legifrance MCP Server."""
+"""Basic tests for the Legifrance MCP Server.
+
+Settings behavior (defaults, env overrides, port/log-level/protocol
+validation, SSL pairing) is exercised against the real pydantic model in
+tests/test_settings.py; this file stays mock-free for settings on purpose.
+"""
 
 import importlib.metadata
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
 from legifrance_mcp.src.mcp import LegifranceMCPServer
-
-
-class TestSettings:
-    """Test settings configuration."""
-
-    def test_default_settings(self):
-        """Test default settings configuration."""
-        # Arrange
-        with patch("legifrance_mcp.src.settings.Settings") as mock_settings_class:
-            mock_settings = Mock()
-            mock_settings.MCP_HOST = "0.0.0.0"
-            mock_settings.MCP_PORT = 4000
-            mock_settings.MCP_TRANSPORT_PROTOCOL = "streamable-http"
-            mock_settings.PYTHON_LOG_LEVEL = "INFO"
-            mock_settings_class.return_value = mock_settings
-
-            # Act
-            from legifrance_mcp.src.settings import Settings
-
-            settings = Settings()
-
-            # Assert
-            assert settings.MCP_HOST == "0.0.0.0"
-            assert settings.MCP_PORT == 4000
-            assert settings.MCP_TRANSPORT_PROTOCOL == "streamable-http"
-            assert settings.PYTHON_LOG_LEVEL == "INFO"
-
-    def test_port_validation(self):
-        """Test port validation logic."""
-        # Arrange
-        with patch("legifrance_mcp.src.settings.Settings") as mock_settings_class:
-            mock_settings = Mock()
-            mock_settings.MCP_PORT = 4000
-            mock_settings_class.return_value = mock_settings
-
-            # Act
-            from legifrance_mcp.src.settings import Settings
-
-            settings = Settings()
-
-            # Assert
-            assert 1024 <= settings.MCP_PORT <= 65535
-
-    def test_log_level_validation(self):
-        """Test log level validation logic."""
-        # Arrange
-        valid_levels = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-        with patch("legifrance_mcp.src.settings.Settings") as mock_settings_class:
-            mock_settings = Mock()
-            mock_settings.PYTHON_LOG_LEVEL = "INFO"
-            mock_settings_class.return_value = mock_settings
-
-            # Act
-            from legifrance_mcp.src.settings import Settings
-
-            settings = Settings()
-
-            # Assert
-            assert settings.PYTHON_LOG_LEVEL.upper() in valid_levels
-
-    def test_transport_protocol_validation(self):
-        """Test transport protocol validation logic."""
-        # Arrange
-        valid_protocols = ["streamable-http", "sse", "http"]
-        with patch("legifrance_mcp.src.settings.Settings") as mock_settings_class:
-            mock_settings = Mock()
-            mock_settings.MCP_TRANSPORT_PROTOCOL = "streamable-http"
-            mock_settings_class.return_value = mock_settings
-
-            # Act
-            from legifrance_mcp.src.settings import Settings
-
-            settings = Settings()
-
-            # Assert
-            assert settings.MCP_TRANSPORT_PROTOCOL in valid_protocols
 
 
 class TestServer:
@@ -111,22 +40,6 @@ class TestServer:
             server = LegifranceMCPServer()
         mock_fastmcp.assert_called_once_with("legifrance")
         assert server.mcp is mock_fastmcp.return_value
-
-    def test_transport_protocol_configuration(self):
-        """Test transport protocol configuration."""
-        # Arrange
-        with patch("legifrance_mcp.src.settings.Settings") as mock_settings_class:
-            mock_settings = Mock()
-            mock_settings.MCP_TRANSPORT_PROTOCOL = "streamable-http"
-            mock_settings_class.return_value = mock_settings
-
-            # Act
-            from legifrance_mcp.src.settings import Settings
-
-            settings = Settings()
-
-            # Assert
-            assert settings.MCP_TRANSPORT_PROTOCOL == "streamable-http"
 
 
 class TestMain:
@@ -199,43 +112,3 @@ class TestIntegration:
 
         assert isinstance(__version__, str)
         assert __version__ == importlib.metadata.version("legifrance-mcp")
-
-
-class TestConfiguration:
-    """Test configuration and environment handling."""
-
-    def test_environment_variable_handling(self):
-        """Test environment variable handling."""
-        # Arrange
-        with patch("legifrance_mcp.src.settings.Settings") as mock_settings_class:
-            mock_settings = Mock()
-            mock_settings.MCP_HOST = "0.0.0.0"
-            mock_settings.MCP_PORT = 4000
-            mock_settings_class.return_value = mock_settings
-
-            # Act
-            from legifrance_mcp.src.settings import Settings
-
-            settings = Settings()
-
-            # Assert
-            assert settings.MCP_HOST == "0.0.0.0"
-            assert settings.MCP_PORT == 4000
-
-    def test_ssl_configuration(self):
-        """Test SSL configuration handling."""
-        # Arrange
-        with patch("legifrance_mcp.src.settings.Settings") as mock_settings_class:
-            mock_settings = Mock()
-            mock_settings.MCP_SSL_KEYFILE = "/path/to/key.pem"
-            mock_settings.MCP_SSL_CERTFILE = "/path/to/cert.pem"
-            mock_settings_class.return_value = mock_settings
-
-            # Act
-            from legifrance_mcp.src.settings import Settings
-
-            settings = Settings()
-
-            # Assert
-            assert settings.MCP_SSL_KEYFILE == "/path/to/key.pem"
-            assert settings.MCP_SSL_CERTFILE == "/path/to/cert.pem"
