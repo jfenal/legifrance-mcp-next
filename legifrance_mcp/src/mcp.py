@@ -7,8 +7,6 @@ clients. It uses FastMCP to register and manage MCP capabilities.
 
 from fastmcp import FastMCP
 
-from legifrance_mcp.src.settings import settings
-
 # Import tools from the tools package
 from legifrance_mcp.src.tools.feedback_tool import legifrance_feedback
 from legifrance_mcp.src.tools.get_article_tool import get_article
@@ -26,10 +24,7 @@ from legifrance_mcp.src.tools.rechercher_jurisprudence_tool import (
 from legifrance_mcp.src.tools.rechercher_texte_legal_tool import (
     rechercher_dans_texte_legal,
 )
-from legifrance_mcp.utils.pylogger import (
-    force_reconfigure_all_loggers,
-    get_python_logger,
-)
+from legifrance_mcp.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
 
@@ -42,15 +37,16 @@ class LegifranceMCPServer:
     """
 
     def __init__(self):
-        """Initialize the MCP server with the Légifrance/Judilibre search tools."""
+        """Initialize the MCP server with the Légifrance/Judilibre search tools.
+
+        Logging is configured once by the entry point -- both main.py and
+        api.py call pylogger.setup_logging() before constructing this server
+        -- so the constructor must not reconfigure it. Doing so would
+        reintroduce the second setup point that #33 removed.
+        """
         try:
             # Initialize FastMCP server
             self.mcp = FastMCP("legifrance")
-
-            # Force reconfigure all loggers after FastMCP initialization to ensure structured logging
-            force_reconfigure_all_loggers(
-                settings.PYTHON_LOG_LEVEL, log_file=settings.LOG_FILE_PATH
-            )
 
             self._register_mcp_tools()
 

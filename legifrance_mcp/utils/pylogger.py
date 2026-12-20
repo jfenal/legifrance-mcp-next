@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Set, Union
 
 import structlog
 
-from legifrance_mcp.utils.redaction import redact_event
+from legifrance_mcp.utils.redaction import RedactFilter, redact_event
 
 # HTTP clients
 HTTP_CLIENT_LOGGERS = {
@@ -100,16 +100,22 @@ def _configure_root_handlers(
     The root logger's own level is kept at DEBUG so a file handler can
     capture full detail even when the console handler (which does honor
     `log_level`) is quieter -- each handler filters independently.
+
+    Both handlers carry a `RedactFilter`: the structlog processor chain only
+    redacts records that go through structlog, so plain stdlib records from
+    third-party loggers would otherwise reach stderr/the file verbatim (#63).
     """
     root = logging.getLogger()
     root.handlers.clear()
     root.setLevel(logging.DEBUG)
 
     formatter = logging.Formatter("%(message)s")
+    redact_filter = RedactFilter()
 
     stderr_handler = logging.StreamHandler(stream=sys.stderr)
     stderr_handler.setLevel(log_level)
     stderr_handler.setFormatter(formatter)
+    stderr_handler.addFilter(redact_filter)
     root.addHandler(stderr_handler)
 
     log_path = _prepare_log_file(log_file)
@@ -117,6 +123,7 @@ def _configure_root_handlers(
         file_handler = logging.FileHandler(log_path)
         file_handler.setLevel(logging.DEBUG)
         file_handler.setFormatter(formatter)
+        file_handler.addFilter(redact_filter)
         root.addHandler(file_handler)
 
 

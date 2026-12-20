@@ -7,6 +7,7 @@ free-text fields can embed an identifier, email, or local path that has
 no business leaving the machine).
 """
 
+import logging
 import re
 from typing import Any, MutableMapping
 
@@ -76,3 +77,32 @@ def redact_event(
         if isinstance(value, str):
             event_dict[key] = redact(value, preserve=TOOL_NAMES)
     return event_dict
+
+
+class RedactFilter(logging.Filter):
+    """logging.Filter that redacts secrets/PII from plain stdlib log records.
+
+    `redact_event` only covers records that travel the structlog processor
+    chain. Third-party libraries (httpx, urllib3, ...) and any direct
+    `logging.getLogger()` caller write through plain stdlib loggers, whose
+    records reach the root handlers untouched -- so a token or PII a library
+    interpolates into a message would land in stderr/the log file verbatim.
+    Attaching this filter to the root handlers closes that gap whatever the
+    emitting logger is.
+
+    Idempotent by construction: the same regexes and the same `preserve` set
+    run on both passes, and the `[redacted-*]` markers themselves are too
+    short to match `_LONG_TOKEN_RE`, so records that already went through
+    `redact_event` are not mangled by a second pass.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Redact the record's message in place; never drops the record."""
+        message = record.getMessage()
+        redacted = redact(message, preserve=TOOL_NAMES)
+        if redacted is not None and redacted != message:
+            record.msg = redacted
+            # Drop the args so the formatter cannot re-interpolate the
+            # original (unredacted) values into the message we just replaced.
+            record.args = ()
+        return True

@@ -90,11 +90,8 @@ class TestServer:
     def test_server_initialization(self):
         """Test that server can be initialized."""
         with (
-            patch("legifrance_mcp.src.mcp.settings") as mock_settings,
-            patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers"),
             patch("legifrance_mcp.src.mcp.FastMCP"),
         ):
-            mock_settings.PYTHON_LOG_LEVEL = "INFO"
             server = LegifranceMCPServer()
             assert server is not None
             assert hasattr(server, "mcp")
@@ -103,22 +100,16 @@ class TestServer:
     def test_server_has_mcp_tools(self):
         """Test that server has MCP tools registered."""
         with (
-            patch("legifrance_mcp.src.mcp.settings") as mock_settings,
-            patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers"),
             patch("legifrance_mcp.src.mcp.FastMCP"),
         ):
-            mock_settings.PYTHON_LOG_LEVEL = "INFO"
             server = LegifranceMCPServer()
             assert hasattr(server, "_register_mcp_tools")
 
     def test_server_mcp_instance(self):
         """Test that server has a valid FastMCP instance."""
         with (
-            patch("legifrance_mcp.src.mcp.settings") as mock_settings,
-            patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers"),
             patch("legifrance_mcp.src.mcp.FastMCP"),
         ):
-            mock_settings.PYTHON_LOG_LEVEL = "INFO"
             server = LegifranceMCPServer()
             assert server.mcp is not None
             assert hasattr(server.mcp, "tool")

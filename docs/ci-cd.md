@@ -44,23 +44,26 @@ All workflows include concurrency blocks to prevent redundant runs:
 Before pushing code, run the same checks that CI runs:
 
 ```bash
-# Install development dependencies
-uv pip install -e ".[dev]"
+# Install dependencies from the lockfile (same command CI runs)
+uv sync --locked --extra dev
 
 # Run all pre-commit checks
-pre-commit run --all-files
+uv run --extra dev pre-commit run --all-files
 
 # Run tests with coverage
-pytest --cov=legifrance_mcp --cov-fail-under=80
+uv run --extra dev pytest --cov=legifrance_mcp --cov-fail-under=90
 
 # Run security checks
-bandit -r legifrance_mcp/
-safety check
+uv run --extra dev bandit -r legifrance_mcp/
 
 # Build and test container
 podman build -t legifrance-mcp .
 podman run --rm legifrance-mcp python -c "import legifrance_mcp; print('OK')"
 ```
+
+> Use `uv run --extra dev ...` rather than a bare `uv run`: `.python-version`
+> pins 3.12, so `uv run` re-resolves the interpreter, recreates `.venv`, and
+> drops the `dev` extra -- which is how CI once lost pytest on the 3.13 leg.
 
 ## Branch Protection
 

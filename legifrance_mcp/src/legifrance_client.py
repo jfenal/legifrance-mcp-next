@@ -87,11 +87,14 @@ def get_judilibre_client() -> JudilibreClient:
     """
     global _judilibre_client
     if _judilibre_client is None:
-        if not settings.JUDILIBRE_API_KEY:
+        api_key = settings.JUDILIBRE_API_KEY
+        # get_secret_value(): a SecretStr is always truthy, so `not api_key`
+        # alone would let a configured-but-empty key through.
+        if not api_key or not api_key.get_secret_value():
             raise ValueError("JUDILIBRE_API_KEY doit être défini")
         api_url = _JUDILIBRE_URLS.get(settings.PISTE_ENV, JUDILIBRE_SANDBOX_URL)
         client = JudilibreClient(
-            _api_config(), key_id=settings.JUDILIBRE_API_KEY, api_url=api_url
+            _api_config(), key_id=api_key.get_secret_value(), api_url=api_url
         )
         # Judilibre has the looser 20 req/s PISTE quota, but it gets its
         # own shared window so concurrent Judilibre calls still can't

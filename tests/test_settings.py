@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -12,11 +13,24 @@ from pydantic import SecretStr, ValidationError
 import legifrance_mcp.src.settings as settings_module
 from legifrance_mcp.src.settings import (
     Settings,
+    parse_cors_list,
     parse_sso_scopes,
     repo_root,
     resolve_dotenv_path,
+    secret_is_set,
     validate_config,
 )
+
+
+def _force_transport(settings: Settings, protocol: str) -> None:
+    """Assign MCP_TRANSPORT_PROTOCOL past its Literal type.
+
+    The field is a Literal now (#67), so a plain assignment is a type error.
+    These tests exist precisely to assert the *runtime* rejection that
+    validate_config still performs for post-construction mutation, so the
+    cast is the intent, not a workaround.
+    """
+    cast(Any, settings).MCP_TRANSPORT_PROTOCOL = protocol
 
 
 class TestSettings:
@@ -205,21 +219,30 @@ class TestValidateConfig:
         """Test validation with invalid transport protocol."""
         # Arrange
         settings = Settings()
-        settings.MCP_TRANSPORT_PROTOCOL = "invalid"
+        _force_transport(settings, "invalid")
 
         # Act & Assert
         with pytest.raises(ValueError, match="MCP_TRANSPORT_PROTOCOL must be one of"):
             validate_config(settings)
 
+    def test_invalid_transport_protocol_rejected_at_construction(self):
+        """A bad env value fails at construction, not at validate_config (#67).
+
+        The field is a Literal now, matching PYTHON_LOG_LEVEL/PISTE_ENV; the
+        runtime check above stays as defense for post-construction assignment.
+        """
+        with pytest.raises(ValidationError, match="MCP_TRANSPORT_PROTOCOL"):
+            cast(Any, Settings)(MCP_TRANSPORT_PROTOCOL="invalid")
+
     def test_valid_transport_protocols(self):
         """Test all valid transport protocols pass validation."""
         # Arrange
-        valid_protocols = ["streamable-http", "sse", "http"]
+        valid_protocols = ["streamable-http", "sse", "http", "stdio"]
 
         # Act & Assert
         for protocol in valid_protocols:
             settings = Settings()
-            settings.MCP_TRANSPORT_PROTOCOL = protocol
+            _force_transport(settings, protocol)
             validate_config(settings)  # Should not raise
 
     def test_ssl_pair_both_set_passes(self):
@@ -268,6 +291,34 @@ class TestValidateConfig:
         settings = Settings(CORS_ORIGINS=["*"], CORS_CREDENTIALS=False)
         validate_config(settings)  # Should not raise
 
+    def test_cors_env_accepts_comma_separated(self, monkeypatch):
+        """Comma-separated CORS_* values no longer crash at import (#60).
+
+        pydantic-settings decodes List[str] as JSON, so a plain
+        `CORS_ORIGINS=https://a,https://b` in .env used to raise SettingsError.
+        """
+        monkeypatch.setenv("CORS_ORIGINS", "https://a.example,https://b.example")
+        monkeypatch.setenv("CORS_METHODS", "GET,POST")
+        monkeypatch.setenv("CORS_HEADERS", "*")
+        parsed = Settings()
+
+        assert parsed.CORS_ORIGINS == ["https://a.example", "https://b.example"]
+        assert parsed.CORS_METHODS == ["GET", "POST"]
+        assert parsed.CORS_HEADERS == ["*"]
+
+    def test_cors_env_still_accepts_json(self, monkeypatch):
+        """The JSON format keeps working alongside the comma-separated one (#60)."""
+        monkeypatch.setenv("CORS_ORIGINS", '["https://a.example", "https://b.example"]')
+        assert Settings().CORS_ORIGINS == ["https://a.example", "https://b.example"]
+
+    def test_parse_cors_list_edge_cases(self):
+        """Empty/blank values yield an empty list; non-strings pass through."""
+        assert parse_cors_list("") == []
+        assert parse_cors_list("   ") == []
+        assert parse_cors_list("a,,b,") == ["a", "b"]
+        assert parse_cors_list(["a"]) == ["a"]
+        assert parse_cors_list(None) is None
+
     def test_warns_when_piste_credentials_missing(self):
         """validate_config warns when PISTE OAuth credentials are absent."""
         settings = Settings(
@@ -287,12 +338,42 @@ class TestValidateConfig:
         settings = Settings(
             LEGIFRANCE_OAUTH_ID="an-id",
             LEGIFRANCE_OAUTH_SECRET=SecretStr("a-secret"),
-            JUDILIBRE_API_KEY="a-key",
+            JUDILIBRE_API_KEY=SecretStr("a-key"),
         )
         with patch("legifrance_mcp.src.settings.logger") as mock_logger:
             validate_config(settings)
 
         mock_logger.warning.assert_not_called()
+
+    def test_warns_when_secret_str_is_empty(self):
+        """An empty SecretStr counts as missing, not configured (#44).
+
+        SecretStr objects are always truthy, so `not settings.X` only caught
+        None and let a configured-but-empty credential through silently.
+        """
+        settings = Settings(
+            LEGIFRANCE_OAUTH_ID="an-id",
+            LEGIFRANCE_OAUTH_SECRET=SecretStr(""),
+            JUDILIBRE_API_KEY=SecretStr(""),
+        )
+        with patch("legifrance_mcp.src.settings.logger") as mock_logger:
+            validate_config(settings)
+
+        warnings = [str(c) for c in mock_logger.warning.call_args_list]
+        assert any("LEGIFRANCE_OAUTH_SECRET" in w for w in warnings)
+        assert any("JUDILIBRE_API_KEY" in w for w in warnings)
+
+    def test_judilibre_api_key_is_a_secret_str(self):
+        """The Judilibre key must not leak through repr (#42)."""
+        settings = Settings(JUDILIBRE_API_KEY=SecretStr("a-secret-key"))
+
+        assert "a-secret-key" not in repr(settings)
+        assert isinstance(settings.JUDILIBRE_API_KEY, SecretStr)
+
+    def test_secret_is_set_helper(self):
+        assert secret_is_set(None) is False
+        assert secret_is_set(SecretStr("")) is False
+        assert secret_is_set(SecretStr("x")) is True
 
 
 class TestDotenvAnchoring:
