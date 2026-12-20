@@ -10,8 +10,7 @@ All MCP server capabilities are implemented as **tools** for maximum compatibili
 
 ```python
 def your_tool_function(
-    input_param: str,
-    optional_param: str = "default"
+    input_param: str, optional_param: str = "default"
 ) -> Dict[str, Any]:
     """
     TOOL_NAME=your_tool_function
@@ -38,7 +37,7 @@ def your_tool_function(
             "status": "success",
             "operation": "your_operation",
             "result": result,
-            "message": "Operation completed successfully"
+            "message": "Operation completed successfully",
         }
 
     except Exception as e:
@@ -46,7 +45,7 @@ def your_tool_function(
             "status": "error",
             "operation": "your_operation",
             "error": str(e),
-            "message": "Operation failed"
+            "message": "Operation failed",
         }
 ```
 

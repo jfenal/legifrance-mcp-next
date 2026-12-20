@@ -37,7 +37,7 @@ python examples/langgraph_client.py
 
 ```python
 # Both files - update these URLs
-server_url = "http://localhost:5001"           # Local development
+server_url = "http://localhost:5001"  # Local development
 # server_url = "http://0.0.0.0:4001"          # Custom port
 # server_url = "https://your-mcp.apps.cluster.com"  # Production OpenShift
 ```
@@ -68,10 +68,13 @@ server_url = "http://localhost:5001"           # Local development
 result = await client.call_tool("multiply_numbers", {"a": 5, "b": 3})
 
 # Use your domain tools:
-result = await client.call_tool("execute_domain_query", {
-    "query_type": "performance_analysis",
-    "parameters": {"quarter": "Q3", "region": "EMEA"}
-})
+result = await client.call_tool(
+    "execute_domain_query",
+    {
+        "query_type": "performance_analysis",
+        "parameters": {"quarter": "Q3", "region": "EMEA"},
+    },
+)
 ```
 
 ## 🔍 **Testing Your Server**
