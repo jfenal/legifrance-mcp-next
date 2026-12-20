@@ -1,8 +1,10 @@
 version: 2
 
 updates:
-  # Python dependencies (pip)
-  - package-ecosystem: "pip"
+  # Python dependencies (uv: updates pyproject.toml AND uv.lock together;
+  # the "pip" ecosystem only edits pyproject.toml, which left uv.lock stale
+  # and failed CI's `uv sync --locked` on every Dependabot PR)
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
