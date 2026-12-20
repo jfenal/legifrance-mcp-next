@@ -7,7 +7,6 @@ clients. It uses FastMCP to register and manage MCP capabilities.
 
 from fastmcp import FastMCP
 
-from legifrance_mcp.src.rate_limit import judilibre_rate_limit, legifrance_rate_limit
 from legifrance_mcp.src.settings import settings
 
 # Import tools from the tools package
@@ -76,16 +75,20 @@ class LegifranceMCPServer:
         - get_text_history: Historique des modifications d'un texte légal
         - legifrance_feedback: Retour d'utilisation (friction mécanique des outils)
         """
-        # Rate-limited at registration time (not by decorating the tool
-        # functions directly) to PISTE's real published per-second quotas --
-        # 2 req/s for Légifrance-backed tools, 20 req/s for Judilibre -- so
-        # unit tests calling these functions directly never hit the limiter.
-        self.mcp.tool()(legifrance_rate_limit(rechercher_code))
-        self.mcp.tool()(legifrance_rate_limit(get_article))
-        self.mcp.tool()(legifrance_rate_limit(rechercher_dans_texte_legal))
-        self.mcp.tool()(legifrance_rate_limit(rechercher_jurisprudence_judiciaire))
-        self.mcp.tool()(legifrance_rate_limit(rechercher_jurisprudence_administrative))
-        self.mcp.tool()(judilibre_rate_limit(rechercher_jurisprudence_judilibre))
-        self.mcp.tool()(legifrance_rate_limit(get_text_history))
-        # Not rate-limited: writes to a local log file only, no PISTE call.
+        # Rate limiting is NOT applied here: it lives at the HTTP-client
+        # boundary (legifrance_client.py wraps call_api/get with the shared
+        # per-API-family limiter from rate_limit.py) so that (a) all
+        # Légifrance-backed tools share one 2 req/s window instead of each
+        # getting their own, and (b) multi-request tool calls consume one
+        # slot per actual API request. Decorating the tools instead would
+        # count one tool invocation as one request and give each tool a
+        # separate window -- up to 10 req/s aggregate against PISTE's 2.
+        self.mcp.tool()(rechercher_code)
+        self.mcp.tool()(get_article)
+        self.mcp.tool()(rechercher_dans_texte_legal)
+        self.mcp.tool()(rechercher_jurisprudence_judiciaire)
+        self.mcp.tool()(rechercher_jurisprudence_administrative)
+        self.mcp.tool()(rechercher_jurisprudence_judilibre)
+        self.mcp.tool()(get_text_history)
+        # Writes to a local log file only, no PISTE call.
         self.mcp.tool()(legifrance_feedback)

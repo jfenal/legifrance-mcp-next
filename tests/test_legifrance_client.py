@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 import pytest
+from pydantic import SecretStr
 
 from legifrance_mcp.src import legifrance_client as lc
 
@@ -28,7 +29,7 @@ class TestApiConfig:
 class TestGetJudilibreClient:
     def test_raises_when_key_id_missing(self, monkeypatch):
         monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_ID", "id")
-        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_SECRET", "secret")
+        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_SECRET", SecretStr("secret"))
         monkeypatch.setattr(lc.settings, "JUDILIBRE_API_KEY", None)
 
         with pytest.raises(ValueError, match="JUDILIBRE_API_KEY"):
@@ -36,7 +37,7 @@ class TestGetJudilibreClient:
 
     def test_constructs_and_caches_client(self, monkeypatch):
         monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_ID", "id")
-        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_SECRET", "secret")
+        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_SECRET", SecretStr("secret"))
         monkeypatch.setattr(lc.settings, "JUDILIBRE_API_KEY", "key-id")
 
         with patch.object(lc, "JudilibreClient") as mock_cls:
@@ -82,6 +83,53 @@ class TestClampPageSize:
         assert lc.clamp_page_size(500) == lc.MAX_PAGE_SIZE
 
 
+class TestClampPage:
+    def test_none_passthrough(self):
+        assert lc.clamp_page(None) is None
+
+    def test_valid_page_passthrough(self):
+        assert lc.clamp_page(1) == 1
+        assert lc.clamp_page(42) == 42
+
+    @pytest.mark.parametrize("invalid", (0, -1, -100))
+    def test_rejects_pages_below_one(self, invalid):
+        with pytest.raises(ValueError, match="page invalide"):
+            lc.clamp_page(invalid)
+
+    def test_rejects_bool(self):
+        with pytest.raises(ValueError, match="page invalide"):
+            lc.clamp_page(True)
+
+    def test_rejects_non_int(self):
+        with pytest.raises(ValueError, match="page invalide"):
+            lc.clamp_page("2")  # type: ignore[arg-type]  # exercised as a caller mistake
+
+
+class TestOkErrHelpers:
+    """Issue #30: the shared result-dict helpers must preserve the exact
+    shapes every tool has always returned."""
+
+    def test_ok_shape(self):
+        result = lc.ok("op", "res", "msg")
+        assert result == {
+            "status": "success",
+            "operation": "op",
+            "result": "res",
+            "message": "msg",
+        }
+        assert list(result) == ["status", "operation", "result", "message"]
+
+    def test_err_shape(self):
+        result = lc.err("op", "boom", "msg")
+        assert result == {
+            "status": "error",
+            "operation": "op",
+            "error": "boom",
+            "message": "msg",
+        }
+        assert list(result) == ["status", "operation", "error", "message"]
+
+
 class TestFormatResults:
     def test_notes_remaining_results_beyond_the_cap(self):
         results = list(range(lc.MAX_RESULTS_PER_RESPONSE + 3))
@@ -104,3 +152,18 @@ class TestFormatResults:
         text = "x" * (lc.MAX_CHARS_PER_RESULT + 500)
         output = lc.format_results([text, text], lambda t: t)
         assert output.count("tronqué") == 2
+
+    def test_hidden_results_note_mentions_page_and_more_pages(self):
+        """Issue #31: paginated searches must tell the caller which page is
+        shown and that more pages may exist."""
+        results = list(range(lc.MAX_RESULTS_PER_RESPONSE + 3))
+        output = lc.format_results(results, lambda n: f"item-{n}", page=2, page_size=20)
+        assert "page 2 affichée" in output
+        assert "d'autres pages peuvent exister" in output
+        assert "3 résultat" in output
+
+    def test_hidden_results_note_without_page_args_keeps_old_shape(self):
+        results = list(range(lc.MAX_RESULTS_PER_RESPONSE + 3))
+        output = lc.format_results(results, lambda n: f"item-{n}")
+        assert "3 résultat" in output
+        assert "page" not in output

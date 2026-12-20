@@ -18,6 +18,11 @@ from legifrance_mcp.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
 
+# Tolerance for clock skew between this server and the IdP when checking
+# token expiry: a token expiring within this window is still accepted, so
+# small clock differences don't reject live tokens prematurely.
+TOKEN_EXPIRY_LEEWAY_SECONDS = 30
+
 
 class OAuth2Handler:
     """OAuth2 handler class for managing OAuth authentication flows."""
@@ -48,7 +53,7 @@ class OAuth2Handler:
         token = oauth.fetch_token(
             settings.SSO_TOKEN_URL,
             code=code,
-            client_secret=settings.SSO_CLIENT_SECRET,
+            client_secret=settings.SSO_CLIENT_SECRET.get_secret_value(),
             include_client_id=True,
         )
         return token
@@ -61,7 +66,7 @@ class OAuth2Handler:
             settings.SSO_TOKEN_URL,
             refresh_token=refresh_token,
             client_id=settings.SSO_CLIENT_ID,
-            client_secret=settings.SSO_CLIENT_SECRET,
+            client_secret=settings.SSO_CLIENT_SECRET.get_secret_value(),
         )
         return token
 
@@ -72,7 +77,7 @@ class OAuth2Handler:
             settings.SSO_INTROSPECTION_MODE,
             settings.SSO_INTROSPECTION_URL,
             settings.SSO_CLIENT_ID,
-            settings.SSO_CLIENT_SECRET,
+            settings.SSO_CLIENT_SECRET.get_secret_value(),
         )
         return introspector.introspect(token)
 
@@ -85,9 +90,9 @@ class OAuth2Handler:
             logger.warning("Token is not active")
             return None
 
-        # Check if token is expired
+        # Check if token is expired (with clock-skew leeway)
         exp = introspection_result.get("exp")
-        if exp is not None and int(exp) < time.time():
+        if exp is not None and int(exp) + TOKEN_EXPIRY_LEEWAY_SECONDS < time.time():
             logger.warning("Token has expired")
             return None
 

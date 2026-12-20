@@ -11,10 +11,14 @@ from pylegifrance.fonds.code import Code
 from pylegifrance.models.code.enum import NomCode
 
 from legifrance_mcp.src.legifrance_client import (
+    MAX_CHARS_SINGLE_DOCUMENT,
+    err,
+    format_article,
     get_legifrance_client,
+    ok,
     resolve_code_name,
+    truncate,
 )
-from legifrance_mcp.src.tools.rechercher_code_tool import _format_article
 from legifrance_mcp.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
@@ -54,35 +58,39 @@ async def get_article(code_name: str, num: str) -> Dict[str, Any]:
         resolved = resolve_code_name(code_name)
         if resolved is None:
             examples = ", ".join(member.value for member in list(NomCode)[:5])
-            return {
-                "status": "error",
-                "operation": "get_article",
-                "error": f"Code juridique inconnu: {code_name!r}",
-                "message": f"Exemples de codes valides: {examples}, ...",
-            }
+            return err(
+                "get_article",
+                f"Code juridique inconnu: {code_name!r}",
+                f"Exemples de codes valides: {examples}, ...",
+            )
 
         article = Code(get_legifrance_client()).get_article(resolved.value, num)
 
-        return {
-            "status": "success",
-            "operation": "get_article",
-            "result": _format_article(article),
-            "message": "Article récupéré avec succès.",
-        }
+        return ok(
+            "get_article",
+            truncate(format_article(article), MAX_CHARS_SINGLE_DOCUMENT),
+            "Article récupéré avec succès.",
+        )
 
     except ValueError as e:
-        return {
-            "status": "success",
-            "operation": "get_article",
-            "result": "Aucun résultat.",
-            "message": str(e),
-        }
+        # pylegifrance raises ValueError for both "article not found" and
+        # API-contract failures (e.g. an unresolvable code title). Only the
+        # former is a legitimate empty result; the latter must surface as an
+        # error instead of masquerading as "no article".
+        message = str(e)
+        if "non trouvé" in message.casefold():
+            return ok("get_article", "Aucun résultat.", message)
+        logger.error(f"Error in get_article tool: {e}")
+        return err(
+            "get_article",
+            message,
+            "Échec de la récupération de l'article.",
+        )
 
     except Exception as e:
         logger.error(f"Error in get_article tool: {e}")
-        return {
-            "status": "error",
-            "operation": "get_article",
-            "error": str(e),
-            "message": "Échec de la récupération de l'article.",
-        }
+        return err(
+            "get_article",
+            str(e),
+            "Échec de la récupération de l'article.",
+        )

@@ -10,10 +10,17 @@ from pylegifrance.fonds.loda import Loda
 from pylegifrance.models.loda.search import SearchRequest as LodaSearchRequest
 
 from legifrance_mcp.src.legifrance_client import (
+    VALID_LODA_CHAMPS,
+    clamp_page,
     clamp_page_size,
+    clamp_proximity,
+    err,
     format_results,
     get_legifrance_client,
+    is_valid_type_recherche,
     normalize_type_recherche,
+    ok,
+    type_recherche_error,
 )
 from legifrance_mcp.utils.pylogger import get_python_logger
 
@@ -27,6 +34,7 @@ async def rechercher_dans_texte_legal(
     type_recherche: Optional[str] = None,
     proximite: Optional[int] = None,
     page_size: Optional[int] = None,
+    page: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Recherche un article dans un texte légal (loi, ordonnance, décret, arrêté).
 
@@ -34,7 +42,7 @@ async def rechercher_dans_texte_legal(
     DISPLAY_NAME=Recherche dans les textes légaux
     USECASE=Trouver un article précis ou des mots-clés dans une loi, ordonnance, décret ou arrêté
     INSTRUCTIONS=1. Fournir text_id (numéro de texte, ex "78-17") et/ou search (mots-clés), 2. Affiner avec champ/type_recherche/proximite si besoin
-    INPUT_DESCRIPTION=text_id (numéro du texte, format AAAA-NUMERO), search (mots-clés ou numéro d'article), champ ("ALL"/"TITLE"/"TABLE"/"NUM_ARTICLE"/"ARTICLE"), type_recherche ("TOUS_LES_MOTS_DANS_UN_CHAMP"/"EXPRESSION_EXACTE"/"AU_MOINS_UN_MOT"), proximite (distance max en mots), page_size (max 20)
+    INPUT_DESCRIPTION=text_id (numéro du texte, format AAAA-NUMERO), search (mots-clés ou numéro d'article, non vide), champ (zone de recherche; valeurs courantes "ALL"/"TITLE"/"NUM_ARTICLE"/"ARTICLE", la liste complète est renvoyée en cas de valeur invalide), type_recherche (UN_DES_MOTS/EXACTE/TOUS_LES_MOTS_DANS_UN_CHAMP/AUCUN_DES_MOTS/AUCUNE_CORRESPONDANCE_A_CETTE_EXPRESSION), proximite (distance max en mots, 1-100), page_size (max 20), page (numéro de page, 1-based, défaut 1). Au moins un de search/text_id est requis.
     OUTPUT_DESCRIPTION=Dictionnaire avec status, résultats formatés en Markdown, et message
     EXAMPLES=rechercher_dans_texte_legal(text_id="78-17", search="7", champ="NUM_ARTICLE"), rechercher_dans_texte_legal(search="signature électronique validité conditions")
     PREREQUISITES=None
@@ -43,20 +51,47 @@ async def rechercher_dans_texte_legal(
     I/O-bound operation - uses async def for the underlying Légifrance API call.
 
     Args:
-        search: Mots-clés de recherche ou numéro d'article.
+        search: Mots-clés de recherche ou numéro d'article (non vide si fourni).
         text_id: Le numéro du texte (format AAAA-NUMERO, ex: "78-17").
-        champ: Champ de recherche.
-        type_recherche: Type de recherche.
-        proximite: Distance maximale en mots entre les termes recherchés.
+        champ: Champ de recherche (valeurs de l'enum TypeChamp de Légifrance).
+        type_recherche: Type de recherche (valeurs de l'enum TypeRecherche).
+        proximite: Distance maximale en mots entre les termes recherchés (1-100).
         page_size: Nombre de résultats (max 20).
+        page: Numéro de page à afficher (1-based, défaut 1).
 
     Returns:
         Dict[str, Any]: status, résultats formatés en Markdown, et message.
     """
     try:
+        if search is not None and not search.strip():
+            return err(
+                "rechercher_dans_texte_legal",
+                "search ne peut pas être vide.",
+                "Fournir des mots-clés, ou omettre search pour chercher par text_id uniquement.",
+            )
+        if search is None and text_id is None:
+            return err(
+                "rechercher_dans_texte_legal",
+                "search ou text_id est requis.",
+                "Fournir au moins des mots-clés (search) ou un numéro de texte (text_id).",
+            )
+        if champ is not None and champ not in VALID_LODA_CHAMPS:
+            return err(
+                "rechercher_dans_texte_legal",
+                f"champ invalide: {champ!r}",
+                f"Valeurs valides: {', '.join(VALID_LODA_CHAMPS)}",
+            )
+        if type_recherche is not None and not is_valid_type_recherche(type_recherche):
+            return err(
+                "rechercher_dans_texte_legal",
+                type_recherche_error(type_recherche),
+                "Corriger type_recherche et relancer la recherche.",
+            )
+
+        effective_page = clamp_page(page)
         kwargs: Dict[str, Any] = {}
         if search is not None:
-            kwargs["search"] = search
+            kwargs["search"] = search.strip()
         if text_id is not None:
             kwargs["text_id"] = text_id
         if champ is not None:
@@ -66,31 +101,35 @@ async def rechercher_dans_texte_legal(
         if page_size is not None:
             kwargs["page_size"] = clamp_page_size(page_size)
         if proximite is not None:
-            kwargs["proximity"] = proximite
+            kwargs["proximity"] = clamp_proximity(proximite)
+        if effective_page is not None and effective_page > 1:
+            kwargs["page_number"] = effective_page
 
         query = LodaSearchRequest(**kwargs)
         results = Loda(get_legifrance_client()).search(query)
 
         if not results:
-            return {
-                "status": "success",
-                "operation": "rechercher_dans_texte_legal",
-                "result": "Aucun résultat.",
-                "message": "Aucun texte trouvé pour cette recherche.",
-            }
+            return ok(
+                "rechercher_dans_texte_legal",
+                "Aucun résultat.",
+                "Aucun texte trouvé pour cette recherche.",
+            )
 
-        return {
-            "status": "success",
-            "operation": "rechercher_dans_texte_legal",
-            "result": format_results(results, lambda t: t.to_markdown()),
-            "message": f"{len(results)} résultat(s) trouvé(s).",
-        }
+        return ok(
+            "rechercher_dans_texte_legal",
+            format_results(
+                results,
+                lambda t: t.to_markdown(),
+                page=effective_page or 1,
+                page_size=clamp_page_size(page_size),
+            ),
+            f"{len(results)} résultat(s) trouvé(s).",
+        )
 
     except Exception as e:
         logger.error(f"Error in rechercher_dans_texte_legal tool: {e}")
-        return {
-            "status": "error",
-            "operation": "rechercher_dans_texte_legal",
-            "error": str(e),
-            "message": "Échec de la recherche dans le texte légal.",
-        }
+        return err(
+            "rechercher_dans_texte_legal",
+            str(e),
+            "Échec de la recherche dans le texte légal.",
+        )

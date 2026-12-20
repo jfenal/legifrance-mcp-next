@@ -2,6 +2,7 @@ import time
 from unittest.mock import Mock, patch
 
 import httpx
+from pydantic import SecretStr
 
 from legifrance_mcp.src.oauth.handler import OAuth2Handler
 from legifrance_mcp.src.settings import Settings, parse_sso_scopes
@@ -75,7 +76,7 @@ class TestOAuth2Handler:
         self, mock_create_session, mock_settings
     ):
         """Test getting access token from authorization code flow."""
-        mock_settings.SSO_CLIENT_SECRET = "test_secret"
+        mock_settings.SSO_CLIENT_SECRET = SecretStr("test_secret")
 
         mock_session = Mock()
         mock_token = {"access_token": "token123", "token_type": "Bearer"}
@@ -102,7 +103,7 @@ class TestOAuth2Handler:
     ):
         """Test getting access token from refresh token."""
         mock_settings.SSO_CLIENT_ID = "client123"
-        mock_settings.SSO_CLIENT_SECRET = "secret123"
+        mock_settings.SSO_CLIENT_SECRET = SecretStr("secret123")
 
         mock_session = Mock()
         mock_token = {"access_token": "new_token123", "token_type": "Bearer"}
@@ -125,7 +126,7 @@ class TestOAuth2Handler:
     def test_introspect_token_success(self, mock_post, mock_settings):
         """Test successful token introspection."""
         mock_settings.SSO_CLIENT_ID = "client123"
-        mock_settings.SSO_CLIENT_SECRET = "secret123"
+        mock_settings.SSO_CLIENT_SECRET = SecretStr("secret123")
         mock_settings.SSO_INTROSPECTION_MODE = "rfc7662"
 
         mock_response = Mock()
@@ -152,28 +153,30 @@ class TestOAuth2Handler:
     def test_introspect_token_http_error(self, mock_post, mock_settings):
         """Test token introspection with HTTP error."""
         mock_settings.SSO_CLIENT_ID = "client123"
-        mock_settings.SSO_CLIENT_SECRET = "secret123"
+        mock_settings.SSO_CLIENT_SECRET = SecretStr("secret123")
 
         mock_post.side_effect = httpx.HTTPError("Connection failed")
 
         result = OAuth2Handler.introspect_token("token123")
 
-        assert result["active"] is False
-        assert "Introspection failed" in result["error"]
+        assert result == {"active": False}
+        # Exception internals must not leak to the response.
+        assert "error" not in result
 
     @patch("legifrance_mcp.src.oauth.handler.settings")
     @patch("legifrance_mcp.src.oauth.introspection.httpx.post")
     def test_introspect_token_unexpected_error(self, mock_post, mock_settings):
         """Test token introspection with unexpected error."""
         mock_settings.SSO_CLIENT_ID = "client123"
-        mock_settings.SSO_CLIENT_SECRET = "secret123"
+        mock_settings.SSO_CLIENT_SECRET = SecretStr("secret123")
 
         mock_post.side_effect = Exception("Unexpected error")
 
         result = OAuth2Handler.introspect_token("token123")
 
-        assert result["active"] is False
-        assert "Unexpected error" in result["error"]
+        assert result == {"active": False}
+        # Exception internals must not leak to the response.
+        assert "error" not in result
 
     @patch("legifrance_mcp.src.oauth.handler.OAuth2Handler.introspect_token")
     def test_verify_access_token_active(self, mock_introspect):
@@ -208,6 +211,38 @@ class TestOAuth2Handler:
         mock_introspect.return_value = {
             "active": True,
             "exp": time.time() - 3600,  # Expired 1 hour ago
+            "token_type": "Bearer",
+        }
+
+        result = OAuth2Handler.verify_access_token("token123")
+
+        assert result is None
+
+    @patch("legifrance_mcp.src.oauth.handler.OAuth2Handler.introspect_token")
+    def test_verify_access_token_within_clock_skew_leeway(self, mock_introspect):
+        """A token expired seconds ago is still accepted (clock-skew leeway).
+
+        Introspection responses and local clocks can disagree slightly;
+        without leeway, every request near the expiry boundary would be
+        rejected spuriously.
+        """
+        mock_introspect.return_value = {
+            "active": True,
+            "exp": time.time() - 10,  # Expired 10s ago, within the 30s leeway
+            "token_type": "Bearer",
+        }
+
+        result = OAuth2Handler.verify_access_token("token123")
+
+        assert result is not None
+        assert result["active"] is True
+
+    @patch("legifrance_mcp.src.oauth.handler.OAuth2Handler.introspect_token")
+    def test_verify_access_token_expired_beyond_leeway(self, mock_introspect):
+        """A token expired beyond the leeway is still rejected."""
+        mock_introspect.return_value = {
+            "active": True,
+            "exp": time.time() - 120,  # Expired 2 minutes ago
             "token_type": "Bearer",
         }
 
@@ -281,7 +316,7 @@ class TestOAuth2HandlerIntegration:
         """Test a full OAuth flow simulation."""
         # Setup
         mock_settings.SSO_CLIENT_ID = "client123"
-        mock_settings.SSO_CLIENT_SECRET = "secret123"
+        mock_settings.SSO_CLIENT_SECRET = SecretStr("secret123")
         mock_settings.SSO_CALLBACK_URL = "http://localhost:3000/callback"
         mock_settings.oauth_scopes = ["openid", "email", "profile"]
 

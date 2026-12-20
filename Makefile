@@ -34,7 +34,8 @@ install: ## Install dependencies, pre-commit hooks, and activate venv
 	@exec /tmp/activate_and_shell.sh
 
 clean: ## Remove caches, venv, and build artifacts
-	rm -rf .mypy_cache .ruff_cache .venv __pycache__ activate_and_shell.sh
+	rm -rf .venv .pytest_cache .ruff_cache __pycache__ coverage.xml htmlcov .coverage
+	@rm -f /tmp/activate_and_shell.sh
 
 test: ## Run test suite
 	@if [ ! -d ".venv" ]; then \
@@ -43,13 +44,13 @@ test: ## Run test suite
 	fi
 	.venv/bin/python -m pytest
 
-lint: ## Run ruff linter and mypy type checker
+lint: ## Run ruff linter and basedpyright type checker
 	@if [ ! -d ".venv" ]; then \
 		echo "Error: Virtual environment not found. Run 'make install' first."; \
 		exit 1; \
 	fi
 	.venv/bin/ruff check .
-	.venv/bin/mypy legifrance_mcp/
+	.venv/bin/basedpyright
 
 format: ## Auto-fix lint issues and format code
 	@if [ ! -d ".venv" ]; then \
@@ -136,5 +137,11 @@ undeploy: ## Remove deployment (usage: make undeploy openshift)
 		exit 1; \
 	fi
 
+# Sub-goals accepted alongside a primary target (e.g. `make deploy openshift`).
+SUBGOALS := openshift
+
 %:
-	@:
+	@if [ -z "$(filter $@,$(SUBGOALS))" ]; then \
+		echo "Error: unknown target '$@'. Run 'make help' for usage." >&2; \
+		exit 1; \
+	fi

@@ -1,23 +1,52 @@
 """Settings for the Legifrance MCP Server."""
 
+import logging
 from functools import cached_property
+from pathlib import Path
 from typing import List, Literal, Optional
 
 from dotenv import load_dotenv
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
 
-from legifrance_mcp.utils.pylogger import get_python_logger
+# Deliberately a plain stdlib logger: this module is imported by everything
+# (including the logger setup itself), so it must not configure logging at
+# import time. The server entry point (src/main.py) calls
+# pylogger.setup_logging() before anything else logs.
+logger = logging.getLogger(__name__)
 
-# Initialize logger
-logger = get_python_logger()
+
+def repo_root() -> Path:
+    """Repo root for dev/editable installs.
+
+    This module lives at <repo>/legifrance_mcp/src/settings.py, so the
+    project root is two levels up. Wheel installs put the package under
+    site-packages, where this points somewhere harmless (there is no .env
+    there, and resolve_dotenv_path falls back to the CWD in that case).
+    """
+    return Path(__file__).resolve().parents[2]
+
+
+def resolve_dotenv_path() -> Path:
+    """Locate the .env file to load, independent of the process CWD.
+
+    stdio clients (Claude Desktop, Cursor, Codex) spawn the server with
+    the *client's* CWD, so python-dotenv's default CWD-based resolution
+    never finds the repo's .env. Prefer the repo-root .env (editable
+    installs); fall back to the CWD (wheel installs, or a .env placed
+    next to wherever the process was launched). load_dotenv() is a no-op
+    when the path doesn't exist, so returning a missing path is fine.
+    """
+    candidate = repo_root() / ".env"
+    return candidate if candidate.is_file() else Path.cwd() / ".env"
+
 
 # Load environment variables with error handling
 try:
-    load_dotenv()
+    load_dotenv(resolve_dotenv_path())
 except Exception as e:
     # Log error but don't fail - environment variables might be set directly
-    logger.warning(f"Could not load .env file: {e}")
+    logger.warning("Could not load .env file: %s", e)
 
 
 def parse_sso_scopes(sso_scopes: str) -> list[str]:
@@ -92,7 +121,7 @@ class Settings(BaseSettings):
             "description": "PISTE OAuth2 client ID for the Légifrance/Judilibre APIs",
         },
     )
-    LEGIFRANCE_OAUTH_SECRET: Optional[str] = Field(
+    LEGIFRANCE_OAUTH_SECRET: Optional[SecretStr] = Field(
         default=None,
         json_schema_extra={
             "env": "LEGIFRANCE_OAUTH_SECRET",
@@ -115,19 +144,18 @@ class Settings(BaseSettings):
         },
     )
     FEEDBACK_REPO: str = Field(
-        default="jfenal/legifrance-mcp",
+        default="jfenal/legifrance-mcp-next",
         json_schema_extra={
             "env": "FEEDBACK_REPO",
             "description": "GitHub repo (owner/name) legifrance_feedback suggests filing feedback issues against",
         },
     )
-    PYTHON_LOG_LEVEL: str = Field(
+    PYTHON_LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
         default="INFO",
         json_schema_extra={
             "env": "PYTHON_LOG_LEVEL",
             "description": "Logging level for the application",
             "example": "INFO",
-            "enum": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         },
     )
     LOG_FILE_PATH: Optional[str] = Field(
@@ -161,10 +189,14 @@ class Settings(BaseSettings):
         },
     )
     CORS_CREDENTIALS: bool = Field(
-        default=True,
+        default=False,
         json_schema_extra={
             "env": "CORS_CREDENTIALS",
-            "description": "Allow credentials for CORS requests",
+            "description": (
+                "Allow credentials (cookies) for CORS requests. Cannot be enabled "
+                "together with wildcard CORS_ORIGINS: browsers reject "
+                "Access-Control-Allow-Origin:* on credentialed requests."
+            ),
             "example": True,
         },
     )
@@ -192,8 +224,8 @@ class Settings(BaseSettings):
             "example": "1234567890",
         },
     )
-    SSO_CLIENT_SECRET: str = Field(
-        default="",
+    SSO_CLIENT_SECRET: SecretStr = Field(
+        default=SecretStr(""),
         json_schema_extra={
             "env": "SSO_CLIENT_SECRET",
             "description": "Client secret for the SSO",
@@ -305,7 +337,7 @@ class Settings(BaseSettings):
             "example": "postgres",
         },
     )
-    POSTGRES_PASSWORD: Optional[str] = Field(
+    POSTGRES_PASSWORD: Optional[SecretStr] = Field(
         default=None,
         json_schema_extra={
             "env": "POSTGRES_PASSWORD",
@@ -382,8 +414,9 @@ class Settings(BaseSettings):
 def validate_config(settings: Settings) -> None:
     """Validate configuration settings.
 
-    Performs validation to ensure required settings are present and values
-    are within acceptable ranges.
+    Field-level constraints (port range, log level, SSO scopes) are enforced
+    by pydantic at construction time; this function covers cross-field rules
+    and emits warnings for optional credentials.
 
     Args:
         settings: Settings instance to validate.
@@ -391,19 +424,6 @@ def validate_config(settings: Settings) -> None:
     Raises:
         ValueError: If required configuration is missing or invalid.
     """
-    # Validate port range
-    if not (1024 <= settings.MCP_PORT <= 65535):
-        raise ValueError(
-            f"MCP_PORT must be between 1024 and 65535, got {settings.MCP_PORT}"
-        )
-
-    # Validate log level
-    valid_log_levels = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-    if settings.PYTHON_LOG_LEVEL.upper() not in valid_log_levels:
-        raise ValueError(
-            f"PYTHON_LOG_LEVEL must be one of {valid_log_levels}, got {settings.PYTHON_LOG_LEVEL}"
-        )
-
     # Validate transport protocol
     valid_transport_protocols = ["streamable-http", "sse", "http", "stdio"]
     if settings.MCP_TRANSPORT_PROTOCOL not in valid_transport_protocols:
@@ -411,7 +431,37 @@ def validate_config(settings: Settings) -> None:
             f"MCP_TRANSPORT_PROTOCOL must be one of {valid_transport_protocols}, got {settings.MCP_TRANSPORT_PROTOCOL}"
         )
 
-    validate_sso_scopes(settings.ENABLE_AUTH, settings.SSO_SCOPES)
+    # HTTPS needs both files; a lone keyfile or certfile is silently dropped
+    # by the uvicorn wiring in main.py, so fail fast instead.
+    if bool(settings.MCP_SSL_KEYFILE) != bool(settings.MCP_SSL_CERTFILE):
+        raise ValueError(
+            "MCP_SSL_KEYFILE and MCP_SSL_CERTFILE must be set together "
+            "(or both left unset) to enable HTTPS"
+        )
+
+    # Per the CORS spec, browsers reject Access-Control-Allow-Origin:* on
+    # credentialed requests.
+    if settings.CORS_CREDENTIALS and "*" in settings.CORS_ORIGINS:
+        raise ValueError(
+            "CORS_CREDENTIALS cannot be enabled with wildcard CORS_ORIGINS: "
+            "browsers reject Access-Control-Allow-Origin:* on credentialed requests. "
+            "Set explicit origins in CORS_ORIGINS or disable CORS_CREDENTIALS."
+        )
+
+    # Warn (don't fail) when Légifrance/Judilibre credentials are missing:
+    # the server starts fine, but the PISTE/Judilibre tools would fail
+    # lazily at call time with a generic error.
+    if not settings.LEGIFRANCE_OAUTH_ID or not settings.LEGIFRANCE_OAUTH_SECRET:
+        logger.warning(
+            "LEGIFRANCE_OAUTH_ID / LEGIFRANCE_OAUTH_SECRET are not set: "
+            "Légifrance/Judilibre tools will fail at call time. "
+            "See README.md for how to obtain PISTE credentials."
+        )
+    if not settings.JUDILIBRE_API_KEY:
+        logger.warning(
+            "JUDILIBRE_API_KEY is not set: "
+            "rechercher_jurisprudence_judilibre will fail at call time."
+        )
 
 
 # Create config instance without validation (validation happens in main.py)

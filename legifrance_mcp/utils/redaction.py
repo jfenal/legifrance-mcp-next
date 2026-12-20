@@ -8,10 +8,28 @@ no business leaving the machine).
 """
 
 import re
+from typing import Any, MutableMapping
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[A-Za-z]{2,}")
 _PATH_RE = re.compile(r"(?:[A-Za-z]:)?(?:[\\/][\w.\-]+){2,}")
 _LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_-]{20,}\b")
+
+# Public tool names that appear in log messages and must survive
+# redaction even though they match the long-token shape (they are
+# public API surface, not secrets). Keep in sync with the tools
+# registered in src/mcp.py::_register_mcp_tools.
+TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "rechercher_code",
+        "get_article",
+        "rechercher_dans_texte_legal",
+        "rechercher_jurisprudence_judiciaire",
+        "rechercher_jurisprudence_administrative",
+        "rechercher_jurisprudence_judilibre",
+        "get_text_history",
+        "legifrance_feedback",
+    }
+)
 
 
 def redact(text: str | None, *, preserve: frozenset[str] | None = None) -> str | None:
@@ -35,3 +53,24 @@ def redact(text: str | None, *, preserve: frozenset[str] | None = None) -> str |
         lambda m: m.group(0) if m.group(0) in preserve else "[redacted-id]", text
     )
     return text
+
+
+def redact_event(
+    logger: Any, method_name: str, event_dict: MutableMapping[str, Any]
+) -> MutableMapping[str, Any]:
+    """Structlog processor: redact secrets/PII from every string value.
+
+    Applied to the whole event (message *and* kwargs) so neither
+    f-string-interpolated exceptions nor structured keyword arguments
+    can carry tokens, emails, or paths into logs -- including the
+    API/OAuth log paths, which handle bearer tokens and user identity.
+    Known tool names are preserved (they are indistinguishable from
+    random IDs by regex shape alone, but are public API surface).
+
+    Non-string values (ints, bools, None, nested containers) pass
+    through untouched.
+    """
+    for key, value in event_dict.items():
+        if isinstance(value, str):
+            event_dict[key] = redact(value, preserve=TOOL_NAMES)
+    return event_dict

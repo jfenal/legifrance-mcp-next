@@ -1,15 +1,18 @@
 """OAuth routes module for FastAPI endpoints.
 
-This module registers OAuth 2.0 endpoints with the FastAPI application including:
-- /oauth/authorize - Authorization endpoint
-- /oauth/token - Token endpoint
-- /oauth/register - Client registration endpoint
-- /oauth/introspect - Token introspection endpoint
+This module registers OAuth 2.0 endpoints under the ``/auth`` prefix with
+the FastAPI application, including:
+- /auth/authorize - Authorization endpoint
+- /auth/token - Token endpoint
+- /auth/callback/oidc - Identity-provider callback endpoint
+- /auth/register - Client registration endpoint
+- /auth/introspect - Token introspection endpoint
+- /auth/revoke - Token revocation endpoint (RFC 7009)
 """
 
 from typing import Any, Callable, Dict, Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 
 from . import controller
 from .service import OAuthService
@@ -24,8 +27,8 @@ get_oauth_service: Optional[Callable[[], OAuthService]] = None
 async def callback_endpoint(request: Request):
     """Handle OAuth 2.0 callback endpoint.
 
-    Handles OAuth callback requests from Snowflake.
-    Exchanges authorization code for access token.
+    Handles the identity provider's callback after the user authorizes.
+    Exchanges the authorization code for an access token.
     """
     if get_oauth_service is None:
         raise RuntimeError("OAuth service not initialized")
@@ -82,6 +85,18 @@ async def introspect_endpoint(request: Request) -> Dict[str, Any]:
         raise RuntimeError("OAuth service not initialized")
     oauth_service = get_oauth_service()
     return await controller.handle_introspect(request, oauth_service)
+
+
+@oauth_router.post("/revoke")
+async def revoke_endpoint(request: Request) -> Response:
+    """Handle token revocation endpoint requests (RFC 7009).
+
+    Invalidates an access or refresh token issued by this server.
+    """
+    if get_oauth_service is None:
+        raise RuntimeError("OAuth service not initialized")
+    oauth_service = get_oauth_service()
+    return await controller.handle_revoke(request, oauth_service)
 
 
 def register_oauth_routes(app, oauth_service_provider: Callable[[], OAuthService]):

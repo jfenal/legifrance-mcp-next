@@ -33,6 +33,7 @@ class TestOAuthControllerHandleCallback:
             "user_details": {
                 "auth_code": "stored_code_123",
                 "redirect_uri": "http://localhost:3000/callback",
+                "idp_state": "state_123",
             }
         }
 
@@ -144,6 +145,13 @@ class TestOAuthControllerHandleCallback:
             "code": "auth_code_123",
             "state": "state_123",
         }.get(key)
+        mock_request.session = {
+            "user_details": {
+                "auth_code": "stored_code_123",
+                "redirect_uri": "http://localhost:3000/callback",
+                "idp_state": "state_123",
+            }
+        }
 
         # Mock OAuth2Handler
         mock_token = {"access_token": "dev_token_123", "refresh_token": "refresh123"}
@@ -175,6 +183,136 @@ class TestOAuthControllerHandleCallback:
             assert isinstance(result, JSONResponse)
             assert result.status_code == 200
 
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_handle_callback_state_mismatch_rejected(self, mock_settings):
+        """A callback whose state doesn't match the session-stored IdP state is
+        rejected (login-CSRF protection) before any token exchange happens."""
+        mock_settings.USE_EXTERNAL_BROWSER_AUTH = False
+
+        mock_request = Mock()
+        mock_request.query_params.get.side_effect = lambda key: {
+            "code": "auth_code_123",
+            "state": "attacker_state",
+        }.get(key)
+        mock_request.session = {
+            "user_details": {
+                "auth_code": "stored_code_123",
+                "redirect_uri": "http://localhost:3000/callback",
+                "idp_state": "state_123",
+            }
+        }
+
+        oauth_service = AsyncMock(spec=OAuthService)
+
+        with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
+            with pytest.raises(HTTPException) as exc_info:
+                await controller.handle_callback(mock_request, oauth_service)
+
+            assert exc_info.value.status_code == 400
+            assert _detail(exc_info.value)["error"] == "invalid_request"
+            assert "State mismatch" in _detail(exc_info.value)["error_description"]
+            # The forged code must never be exchanged.
+            mock_handler.get_access_token_from_authorization_code_flow.assert_not_called()
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_handle_callback_missing_idp_state_rejected(self, mock_settings):
+        """A session without a stored IdP state cannot verify the callback."""
+        mock_settings.USE_EXTERNAL_BROWSER_AUTH = False
+
+        mock_request = Mock()
+        mock_request.query_params.get.side_effect = lambda key: {
+            "code": "auth_code_123",
+            "state": "state_123",
+        }.get(key)
+        mock_request.session = {
+            "user_details": {
+                "auth_code": "stored_code_123",
+                "redirect_uri": "http://localhost:3000/callback",
+            }
+        }
+
+        oauth_service = AsyncMock(spec=OAuthService)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_callback(mock_request, oauth_service)
+        assert exc_info.value.status_code == 400
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_handle_callback_token_exchange_failure_returns_502(
+        self, mock_settings
+    ):
+        """IdP token-exchange failures surface as a clean 502, not an unhandled
+        exception or a leaked error body."""
+        mock_settings.USE_EXTERNAL_BROWSER_AUTH = False
+
+        mock_request = Mock()
+        mock_request.query_params.get.side_effect = lambda key: {
+            "code": "auth_code_123",
+            "state": "state_123",
+        }.get(key)
+        mock_request.session = {
+            "user_details": {
+                "auth_code": "stored_code_123",
+                "redirect_uri": "http://localhost:3000/callback",
+                "idp_state": "state_123",
+            }
+        }
+
+        oauth_service = AsyncMock(spec=OAuthService)
+
+        with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
+            mock_handler.get_access_token_from_authorization_code_flow.side_effect = (
+                RuntimeError("idp unreachable at https://internal-idp.example.com")
+            )
+
+            with pytest.raises(HTTPException) as exc_info:
+                await controller.handle_callback(mock_request, oauth_service)
+
+            assert exc_info.value.status_code == 502
+            detail = _detail(exc_info.value)
+            assert detail["error"] == "server_error"
+            # Internal exception text must not leak to the client.
+            assert "internal-idp" not in str(detail)
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_handle_callback_incomplete_session_data_rejected(
+        self, mock_settings
+    ):
+        """A session missing auth_code/redirect_uri yields a 400, not a redirect
+        with code=None."""
+        mock_settings.USE_EXTERNAL_BROWSER_AUTH = False
+
+        mock_request = Mock()
+        mock_request.query_params.get.side_effect = lambda key: {
+            "code": "auth_code_123",
+            "state": "state_123",
+        }.get(key)
+        mock_request.session = {
+            "user_details": {
+                "idp_state": "state_123",
+                # auth_code and redirect_uri missing
+            }
+        }
+
+        oauth_service = AsyncMock(spec=OAuthService)
+
+        with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
+            mock_handler.get_access_token_from_authorization_code_flow.return_value = {
+                "access_token": "token"
+            }
+
+            with pytest.raises(HTTPException) as exc_info:
+                await controller.handle_callback(mock_request, oauth_service)
+            assert exc_info.value.status_code == 400
+            assert (
+                "Incomplete session data"
+                in _detail(exc_info.value)["error_description"]
+            )
+
 
 class TestOAuthControllerHandleAuthorize:
     """Test handle_authorize function."""
@@ -194,7 +332,7 @@ class TestOAuthControllerHandleAuthorize:
 
         # Create mock OAuth service
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_client = AsyncMock(return_value=None)
+        oauth_service.resolve_client = AsyncMock(return_value=None)
 
         with pytest.raises(HTTPException) as exc_info:
             await controller.handle_authorize(mock_request, oauth_service)
@@ -277,7 +415,7 @@ class TestOAuthControllerHandleAuthorize:
         }
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_client = AsyncMock(
+        oauth_service.resolve_client = AsyncMock(
             return_value={"redirect_uris": ["http://localhost:3000/callback"]}
         )
 
@@ -304,7 +442,7 @@ class TestOAuthControllerHandleAuthorize:
         mock_request.session = {}
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_client = AsyncMock(
+        oauth_service.resolve_client = AsyncMock(
             return_value={"redirect_uris": ["http://localhost:3000/callback"]}
         )
         oauth_service.create_authorization_code = AsyncMock(
@@ -323,6 +461,9 @@ class TestOAuthControllerHandleAuthorize:
         assert result.status_code == 302
         assert result.headers["location"] == "https://idp.example.com/authorize"
         assert mock_request.session["user_details"]["auth_code"] == "auth_code_123"
+        # The IdP-generated state must be persisted for the callback's
+        # login-CSRF check.
+        assert mock_request.session["user_details"]["idp_state"] == "idp_state"
         oauth_service.create_authorization_code.assert_called_once_with(
             "client123",
             "http://localhost:3000/callback",
@@ -345,7 +486,7 @@ class TestOAuthControllerHandleAuthorize:
         }
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_client = AsyncMock(
+        oauth_service.resolve_client = AsyncMock(
             side_effect=RuntimeError("storage down")
         )
 
@@ -386,17 +527,16 @@ class TestOAuthControllerHandleToken:
             "client_id": "client123",
             "redirect_uri": "http://localhost:3000/callback",
             "code_challenge": "challenge123",
-            "snowflake_token": {
-                "access_token": "snowflake_access",
-                "refresh_token": "snowflake_refresh",
+            "idp_token": {
+                "access_token": "idp_access",
+                "refresh_token": "idp_refresh",
             },
         }
 
         # Create mock OAuth service
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code = AsyncMock(return_value=code_data)
+        oauth_service.consume_authorization_code = AsyncMock(return_value=code_data)
         oauth_service.validate_client = AsyncMock(return_value={"id": "client123"})
-        oauth_service.mark_code_as_used = AsyncMock()
 
         with patch(
             "legifrance_mcp.src.oauth.controller.verify_code_challenge",
@@ -405,16 +545,68 @@ class TestOAuthControllerHandleToken:
             result = await controller.handle_token(mock_request, oauth_service)
 
             # Verify service calls
-            oauth_service.validate_authorization_code.assert_called_once_with("code123")
+            oauth_service.consume_authorization_code.assert_called_once_with("code123")
             oauth_service.validate_client.assert_called_once_with(
                 "client123", "secret123"
             )
-            oauth_service.mark_code_as_used.assert_called_once_with("code123")
+            # The IdP refresh token is persisted so the refresh grant can
+            # exchange it later.
+            oauth_service.store_idp_refresh_token.assert_called_once_with(
+                "client123", "idp_refresh", None
+            )
 
             # Verify response
-            assert result["access_token"] == "snowflake_access"
-            assert result["refresh_token"] == "snowflake_refresh"
+            assert result["access_token"] == "idp_access"
+            assert result["refresh_token"] == "idp_refresh"
             assert result["token_type"] == "Bearer"
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_handle_token_does_not_log_secrets(self, mock_settings):
+        """The token-request log line must not include client_secret, the
+        authorization code, or the PKCE code_verifier."""
+        mock_settings.COMPATIBLE_WITH_CURSOR = False
+
+        form_data = {
+            "grant_type": "authorization_code",
+            "code": "super-secret-code",
+            "redirect_uri": "http://localhost:3000/callback",
+            "client_id": "client123",
+            "client_secret": "super-secret-client-secret",
+            "code_verifier": "super-secret-verifier",
+        }
+
+        mock_request = AsyncMock()
+        mock_request.headers = {"content-type": "application/x-www-form-urlencoded"}
+        mock_request.form = AsyncMock(return_value=form_data)
+
+        code_data = {
+            "client_id": "client123",
+            "redirect_uri": "http://localhost:3000/callback",
+            "code_challenge": "challenge123",
+            "idp_token": {
+                "access_token": "idp_access",
+                "refresh_token": "idp_refresh",
+            },
+        }
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.consume_authorization_code = AsyncMock(return_value=code_data)
+        oauth_service.validate_client = AsyncMock(return_value={"id": "client123"})
+
+        with (
+            patch(
+                "legifrance_mcp.src.oauth.controller.verify_code_challenge",
+                return_value=True,
+            ),
+            patch("legifrance_mcp.src.oauth.controller.logger") as mock_logger,
+        ):
+            await controller.handle_token(mock_request, oauth_service)
+
+        logged = " ".join(str(call) for call in mock_logger.info.call_args_list)
+        assert "super-secret-client-secret" not in logged
+        assert "super-secret-code" not in logged
+        assert "super-secret-verifier" not in logged
 
     @pytest.mark.asyncio
     async def test_handle_token_invalid_grant_type(self):
@@ -518,7 +710,7 @@ class TestOAuthControllerHandleToken:
         mock_request.body = AsyncMock(return_value=b"")
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code = AsyncMock(
+        oauth_service.consume_authorization_code = AsyncMock(
             side_effect=RuntimeError("storage down")
         )
 
@@ -568,7 +760,7 @@ class TestOAuthControllerHandleToken:
         mock_request.body = AsyncMock(return_value=b"")
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code = AsyncMock(return_value=None)
+        oauth_service.consume_authorization_code = AsyncMock(return_value=None)
 
         with pytest.raises(HTTPException) as exc_info:
             await controller.handle_token(mock_request, oauth_service)
@@ -604,7 +796,7 @@ class TestOAuthControllerHandleToken:
         }
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code = AsyncMock(return_value=code_data)
+        oauth_service.consume_authorization_code = AsyncMock(return_value=code_data)
         oauth_service.validate_client = AsyncMock(return_value={"id": "client123"})
 
         with patch(
@@ -638,14 +830,29 @@ class TestOAuthControllerHandleToken:
             return_value={
                 "client_id": "test_client",
                 "scope": "read",
+                "idp_refresh_token": "idp_refresh_token",
             }
         )
         oauth_service.validate_client = AsyncMock(return_value={"id": "test_client"})
 
-        result = await controller.handle_token(mock_request, oauth_service)
+        with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
+            mock_handler.get_access_token_from_refresh_token.return_value = {
+                "access_token": "new_access_token",
+                "refresh_token": "new_refresh_token",
+                "expires_in": 7200,
+            }
 
-        assert result["access_token"] == "refreshed_access_token_placeholder"
+            result = await controller.handle_token(mock_request, oauth_service)
+
+        assert result["access_token"] == "new_access_token"
+        assert result["refresh_token"] == "new_refresh_token"
         assert result["token_type"] == "Bearer"
+        mock_handler.get_access_token_from_refresh_token.assert_called_once_with(
+            "idp_refresh_token"
+        )
+        oauth_service.rotate_refresh_token.assert_called_once_with(
+            "valid_refresh_token", "test_client", "new_refresh_token", "read"
+        )
 
     @patch("legifrance_mcp.src.oauth.controller.settings")
     @pytest.mark.asyncio
@@ -1058,6 +1265,177 @@ class TestOAuthControllerHandleIntrospect:
         assert _detail(exc_info.value)["error"] == "server_error"
 
 
+class TestOAuthControllerHandleRevoke:
+    """Test handle_revoke function."""
+
+    @pytest.mark.asyncio
+    async def test_handle_revoke_success(self):
+        """Test unauthenticated revocation (discovery advertises 'none')."""
+        mock_request = AsyncMock()
+        mock_request.headers = {"content-type": "application/x-www-form-urlencoded"}
+        mock_request.form = AsyncMock(return_value={"token": "refresh123"})
+        mock_request.json = AsyncMock()
+        mock_request.query_params = {}
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.revoke_token = AsyncMock(return_value=True)
+
+        result = await controller.handle_revoke(mock_request, oauth_service)
+
+        oauth_service.revoke_token.assert_called_once_with("refresh123", None)
+        oauth_service.validate_client.assert_not_called()
+        assert result.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_handle_revoke_passes_type_hint(self):
+        """Test token_type_hint is forwarded to the service."""
+        mock_request = AsyncMock()
+        mock_request.headers = {"content-type": "application/x-www-form-urlencoded"}
+        mock_request.form = AsyncMock(
+            return_value={"token": "refresh123", "token_type_hint": "refresh_token"}
+        )
+        mock_request.json = AsyncMock()
+        mock_request.query_params = {}
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.revoke_token = AsyncMock(return_value=True)
+
+        result = await controller.handle_revoke(mock_request, oauth_service)
+
+        oauth_service.revoke_token.assert_called_once_with(
+            "refresh123", "refresh_token"
+        )
+        assert result.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_handle_revoke_unknown_token_still_200(self):
+        """Test revoking an unknown token responds 200 (no validity oracle)."""
+        mock_request = AsyncMock()
+        mock_request.headers = {"content-type": "application/x-www-form-urlencoded"}
+        mock_request.form = AsyncMock(return_value={"token": "does-not-exist"})
+        mock_request.json = AsyncMock()
+        mock_request.query_params = {}
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.revoke_token = AsyncMock(return_value=False)
+
+        result = await controller.handle_revoke(mock_request, oauth_service)
+
+        assert result.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_handle_revoke_missing_token(self):
+        """Test missing token parameter is rejected as invalid_request."""
+        mock_request = AsyncMock()
+        mock_request.headers = {"content-type": "application/x-www-form-urlencoded"}
+        mock_request.form = AsyncMock(return_value={})
+        mock_request.json = AsyncMock()
+        mock_request.query_params = {}
+
+        oauth_service = AsyncMock(spec=OAuthService)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_revoke(mock_request, oauth_service)
+
+        assert exc_info.value.status_code == 400
+        assert _detail(exc_info.value)["error"] == "invalid_request"
+        oauth_service.revoke_token.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_handle_revoke_basic_auth_valid(self):
+        """Test Basic-authenticated revocation validates the client."""
+        import base64
+
+        credentials = base64.b64encode(b"client123:secret123").decode("utf-8")
+
+        mock_request = AsyncMock()
+        mock_request.headers = {
+            "content-type": "application/x-www-form-urlencoded",
+            "authorization": f"Basic {credentials}",
+        }
+        mock_request.form = AsyncMock(return_value={"token": "refresh123"})
+        mock_request.json = AsyncMock()
+        mock_request.query_params = {}
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.validate_client = AsyncMock(return_value={"id": "client123"})
+        oauth_service.revoke_token = AsyncMock(return_value=True)
+
+        result = await controller.handle_revoke(mock_request, oauth_service)
+
+        oauth_service.validate_client.assert_called_once_with("client123", "secret123")
+        oauth_service.revoke_token.assert_called_once_with("refresh123", None)
+        assert result.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_handle_revoke_basic_auth_invalid(self):
+        """Test invalid Basic credentials are rejected before revoking."""
+        import base64
+
+        credentials = base64.b64encode(b"client123:wrong").decode("utf-8")
+
+        mock_request = AsyncMock()
+        mock_request.headers = {
+            "content-type": "application/x-www-form-urlencoded",
+            "authorization": f"Basic {credentials}",
+        }
+        mock_request.form = AsyncMock(return_value={"token": "refresh123"})
+        mock_request.json = AsyncMock()
+        mock_request.query_params = {}
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.validate_client = AsyncMock(return_value=None)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_revoke(mock_request, oauth_service)
+
+        assert exc_info.value.status_code == 401
+        assert _detail(exc_info.value)["error"] == "invalid_client"
+        oauth_service.revoke_token.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_handle_revoke_form_credentials_validated(self):
+        """Test client_secret_post-style credentials are validated."""
+        mock_request = AsyncMock()
+        mock_request.headers = {"content-type": "application/x-www-form-urlencoded"}
+        mock_request.form = AsyncMock(
+            return_value={
+                "token": "refresh123",
+                "client_id": "client123",
+                "client_secret": "secret123",
+            }
+        )
+        mock_request.json = AsyncMock()
+        mock_request.query_params = {}
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.validate_client = AsyncMock(return_value={"id": "client123"})
+        oauth_service.revoke_token = AsyncMock(return_value=True)
+
+        result = await controller.handle_revoke(mock_request, oauth_service)
+
+        oauth_service.validate_client.assert_called_once_with("client123", "secret123")
+        assert result.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_handle_revoke_unexpected_error_returns_server_error(self):
+        """Test storage failure surfaces as 500 server_error."""
+        mock_request = AsyncMock()
+        mock_request.headers = {"content-type": "application/x-www-form-urlencoded"}
+        mock_request.form = AsyncMock(return_value={"token": "refresh123"})
+        mock_request.json = AsyncMock()
+        mock_request.query_params = {}
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.revoke_token = AsyncMock(side_effect=RuntimeError("storage down"))
+
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_revoke(mock_request, oauth_service)
+
+        assert exc_info.value.status_code == 500
+        assert _detail(exc_info.value)["error"] == "server_error"
+
+
 class TestOAuthControllerIntegration:
     """Integration tests for OAuth controller."""
 
@@ -1196,7 +1574,7 @@ class TestAuthorizationCodeGrantEdgeCases:
         )
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code.return_value = None
+        oauth_service.consume_authorization_code.return_value = None
 
         with pytest.raises(HTTPException) as exc_info:
             await controller.handle_authorization_code_grant(
@@ -1209,9 +1587,7 @@ class TestAuthorizationCodeGrantEdgeCases:
             "Invalid or expired authorization code"
             in _detail(exc_info.value)["error_description"]
         )
-        oauth_service.validate_authorization_code.assert_called_once_with(
-            "invalid_code"
-        )
+        oauth_service.consume_authorization_code.assert_called_once_with("invalid_code")
 
     @patch("legifrance_mcp.src.oauth.controller.settings")
     @pytest.mark.asyncio
@@ -1233,7 +1609,7 @@ class TestAuthorizationCodeGrantEdgeCases:
         )
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code.return_value = {
+        oauth_service.consume_authorization_code.return_value = {
             "client_id": "test_client",
             "redirect_uri": "http://localhost:3000/callback",
             "code_challenge": "test_challenge",
@@ -1272,7 +1648,7 @@ class TestAuthorizationCodeGrantEdgeCases:
         )
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code.return_value = {
+        oauth_service.consume_authorization_code.return_value = {
             "client_id": "test_client",
             "redirect_uri": "http://localhost:3000/callback",
             "code_challenge": "test_challenge",
@@ -1305,7 +1681,7 @@ class TestAuthorizationCodeGrantEdgeCases:
         )
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code.return_value = {
+        oauth_service.consume_authorization_code.return_value = {
             "client_id": "test_client",
             "redirect_uri": "http://localhost:3000/callback",
             "code_challenge": "test_challenge",
@@ -1342,7 +1718,7 @@ class TestAuthorizationCodeGrantEdgeCases:
         )
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code.return_value = {
+        oauth_service.consume_authorization_code.return_value = {
             "client_id": "test_client",
             "redirect_uri": "http://localhost:3000/callback",
             "code_challenge": "test_challenge",
@@ -1368,8 +1744,8 @@ class TestAuthorizationCodeGrantEdgeCases:
             mock_verify.assert_called_once_with("wrong_verifier", "test_challenge")
 
     @pytest.mark.asyncio
-    async def test_successful_grant_with_snowflake_tokens(self):
-        """Test successful authorization code grant with Snowflake tokens."""
+    async def test_successful_grant_with_idp_tokens(self):
+        """Test successful authorization code grant with IdP tokens."""
         from legifrance_mcp.src.oauth.models import (
             AuthorizationCodeTokenRequest,
         )
@@ -1384,18 +1760,17 @@ class TestAuthorizationCodeGrantEdgeCases:
         )
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code.return_value = {
+        oauth_service.consume_authorization_code.return_value = {
             "client_id": "test_client",
             "redirect_uri": "http://localhost:3000/callback",
             "code_challenge": "test_challenge",
             "scope": "read write",
-            "snowflake_token": {
-                "access_token": "snowflake_access_token",
-                "refresh_token": "snowflake_refresh_token",
+            "idp_token": {
+                "access_token": "idp_access_token",
+                "refresh_token": "idp_refresh_token",
             },
         }
         oauth_service.validate_client.return_value = {"id": "test_client"}
-        oauth_service.mark_code_as_used = AsyncMock()
 
         with patch(
             "legifrance_mcp.src.oauth.controller.verify_code_challenge"
@@ -1406,17 +1781,24 @@ class TestAuthorizationCodeGrantEdgeCases:
                 token_request, oauth_service
             )
 
-            assert result["access_token"] == "snowflake_access_token"
-            assert result["refresh_token"] == "snowflake_refresh_token"
+            assert result["access_token"] == "idp_access_token"
+            assert result["refresh_token"] == "idp_refresh_token"
             assert result["token_type"] == "Bearer"
             assert result["expires_in"] == 3600
             assert result["scope"] == "read write"
 
-            oauth_service.mark_code_as_used.assert_called_once_with("valid_code")
+            # The code was consumed atomically and the IdP refresh token
+            # persisted for the refresh grant.
+            oauth_service.consume_authorization_code.assert_called_once_with(
+                "valid_code"
+            )
+            oauth_service.store_idp_refresh_token.assert_called_once_with(
+                "test_client", "idp_refresh_token", "read write"
+            )
 
     @pytest.mark.asyncio
-    async def test_successful_grant_without_snowflake_tokens(self):
-        """Test successful authorization code grant without Snowflake tokens."""
+    async def test_successful_grant_without_idp_tokens(self):
+        """Test successful authorization code grant without IdP tokens."""
         from legifrance_mcp.src.oauth.models import (
             AuthorizationCodeTokenRequest,
         )
@@ -1431,14 +1813,13 @@ class TestAuthorizationCodeGrantEdgeCases:
         )
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_authorization_code.return_value = {
+        oauth_service.consume_authorization_code.return_value = {
             "client_id": "test_client",
             "redirect_uri": "http://localhost:3000/callback",
             "code_challenge": "test_challenge",
             "scope": "read",
         }
         oauth_service.validate_client.return_value = {"id": "test_client"}
-        oauth_service.mark_code_as_used = AsyncMock()
 
         with patch(
             "legifrance_mcp.src.oauth.controller.verify_code_challenge"
@@ -1455,7 +1836,11 @@ class TestAuthorizationCodeGrantEdgeCases:
             assert result["scope"] == "read"
             assert "refresh_token" not in result
 
-            oauth_service.mark_code_as_used.assert_called_once_with("valid_code")
+            # No IdP refresh token to persist.
+            oauth_service.consume_authorization_code.assert_called_once_with(
+                "valid_code"
+            )
+            oauth_service.store_idp_refresh_token.assert_not_called()
 
 
 class TestRefreshTokenGrantEdgeCases:
@@ -1558,8 +1943,8 @@ class TestRefreshTokenGrantEdgeCases:
         assert "Client ID is required" in _detail(exc_info.value)["error_description"]
 
     @pytest.mark.asyncio
-    async def test_successful_refresh_with_snowflake_token(self):
-        """Test successful refresh token grant with Snowflake token."""
+    async def test_successful_refresh_with_idp_token(self):
+        """Test successful refresh token grant with IdP token."""
         from legifrance_mcp.src.oauth.models import RefreshTokenRequest
 
         token_request = RefreshTokenRequest(
@@ -1574,14 +1959,14 @@ class TestRefreshTokenGrantEdgeCases:
         oauth_service.validate_refresh_token.return_value = {
             "client_id": "test_client",
             "scope": "read",
-            "snowflake_refresh_token": "snowflake_refresh_token",
+            "idp_refresh_token": "idp_refresh_token",
         }
         oauth_service.validate_client.return_value = {"id": "test_client"}
 
         with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
             mock_handler.get_access_token_from_refresh_token.return_value = {
-                "access_token": "new_snowflake_access_token",
-                "refresh_token": "new_snowflake_refresh_token",
+                "access_token": "new_idp_access_token",
+                "refresh_token": "new_idp_refresh_token",
                 "expires_in": 7200,
             }
 
@@ -1589,19 +1974,28 @@ class TestRefreshTokenGrantEdgeCases:
                 token_request, oauth_service
             )
 
-            assert result["access_token"] == "new_snowflake_access_token"
-            assert result["refresh_token"] == "new_snowflake_refresh_token"
+            assert result["access_token"] == "new_idp_access_token"
+            assert result["refresh_token"] == "new_idp_refresh_token"
             assert result["token_type"] == "Bearer"
             assert result["expires_in"] == 7200
             assert result["scope"] == "read write"
 
             mock_handler.get_access_token_from_refresh_token.assert_called_once_with(
-                "snowflake_refresh_token"
+                "idp_refresh_token"
+            )
+
+            # Rotation: the new IdP refresh token is stored and the
+            # presented one is invalidated.
+            oauth_service.rotate_refresh_token.assert_called_once_with(
+                "valid_refresh_token",
+                "test_client",
+                "new_idp_refresh_token",
+                "read",
             )
 
     @pytest.mark.asyncio
-    async def test_snowflake_refresh_failure_fallback(self):
-        """Test fallback when Snowflake token refresh fails."""
+    async def test_idp_refresh_failure_raises_invalid_grant(self):
+        """IdP refresh failure surfaces as invalid_grant, not a placeholder."""
         from legifrance_mcp.src.oauth.models import RefreshTokenRequest
 
         token_request = RefreshTokenRequest(
@@ -1616,27 +2010,30 @@ class TestRefreshTokenGrantEdgeCases:
         oauth_service.validate_refresh_token.return_value = {
             "client_id": "test_client",
             "scope": "read",
-            "snowflake_refresh_token": "invalid_snowflake_refresh_token",
+            "idp_refresh_token": "invalid_idp_refresh_token",
         }
         oauth_service.validate_client.return_value = {"id": "test_client"}
 
         with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
             mock_handler.get_access_token_from_refresh_token.side_effect = Exception(
-                "Snowflake error"
+                "IdP error"
             )
 
-            result = await controller.handle_refresh_token_grant_pydantic(
-                token_request, oauth_service
-            )
+            with pytest.raises(HTTPException) as exc_info:
+                await controller.handle_refresh_token_grant_pydantic(
+                    token_request, oauth_service
+                )
 
-            assert result["access_token"] == "refreshed_access_token_placeholder"
-            assert result["token_type"] == "Bearer"
-            assert result["expires_in"] == 3600
-            assert result["scope"] == "read"
+        assert exc_info.value.status_code == 400
+        assert _detail(exc_info.value)["error"] == "invalid_grant"
+        assert (
+            "Refresh failed; re-authentication required"
+            in _detail(exc_info.value)["error_description"]
+        )
 
     @pytest.mark.asyncio
-    async def test_successful_refresh_without_snowflake_token(self):
-        """Test successful refresh token grant without Snowflake token."""
+    async def test_refresh_without_idp_token_raises_invalid_grant(self):
+        """Rows without a linked IdP refresh token require re-authentication."""
         from legifrance_mcp.src.oauth.models import RefreshTokenRequest
 
         token_request = RefreshTokenRequest(
@@ -1654,14 +2051,18 @@ class TestRefreshTokenGrantEdgeCases:
         }
         oauth_service.validate_client.return_value = {"id": "test_client"}
 
-        result = await controller.handle_refresh_token_grant_pydantic(
-            token_request, oauth_service
-        )
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_refresh_token_grant_pydantic(
+                token_request, oauth_service
+            )
 
-        assert result["access_token"] == "refreshed_access_token_placeholder"
-        assert result["token_type"] == "Bearer"
-        assert result["expires_in"] == 3600
-        assert result["scope"] == "write"
+        assert exc_info.value.status_code == 400
+        assert _detail(exc_info.value)["error"] == "invalid_grant"
+        assert (
+            "Refresh token cannot be exchanged; re-authentication required"
+            in _detail(exc_info.value)["error_description"]
+        )
+        oauth_service.rotate_refresh_token.assert_not_called()
 
 
 class TestClientCredentialsGrantEdgeCases:
@@ -1780,3 +2181,138 @@ class TestClientCredentialsGrantEdgeCases:
         assert result["token_type"] == "Bearer"
         assert result["expires_in"] == 3600
         assert result["scope"] == "client"
+
+
+class TestCursorCompatibilityMode:
+    """COMPATIBLE_WITH_CURSOR=True disables client authentication.
+
+    Cursor's OAuth2 flow sends token requests without client credentials;
+    in this mode the controller must skip client validation (and PKCE for
+    the code grant) instead of rejecting the request. Without coverage
+    here, flipping the flag could silently re-enable auth and break the
+    documented compatibility mode.
+    """
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_cursor_mode_skips_client_validation_auth_code(self, mock_settings):
+        """Code grant: no client validation, no PKCE check."""
+        mock_settings.COMPATIBLE_WITH_CURSOR = True
+
+        from legifrance_mcp.src.oauth.models import AuthorizationCodeTokenRequest
+
+        token_request = AuthorizationCodeTokenRequest(
+            grant_type="authorization_code",
+            code="valid_code",
+            client_id=None,
+            client_secret=None,
+            redirect_uri="http://localhost:3000/callback",
+            code_verifier="test_verifier",
+        )
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.consume_authorization_code.return_value = {
+            "client_id": "test_client",
+            "redirect_uri": "http://localhost:3000/callback",
+            "code_challenge": "test_challenge",
+            "scope": "read",
+        }
+
+        with patch(
+            "legifrance_mcp.src.oauth.controller.verify_code_challenge"
+        ) as mock_verify:
+            result = await controller.handle_authorization_code_grant(
+                token_request, oauth_service
+            )
+
+        assert result["access_token"] == "oauth_access_token_placeholder"
+        oauth_service.validate_client.assert_not_called()
+        mock_verify.assert_not_called()
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_cursor_mode_skips_client_validation_refresh(self, mock_settings):
+        """Refresh grant: no client validation, but the IdP exchange still happens."""
+        mock_settings.COMPATIBLE_WITH_CURSOR = True
+
+        from legifrance_mcp.src.oauth.models import RefreshTokenRequest
+
+        token_request = RefreshTokenRequest(
+            grant_type="refresh_token",
+            refresh_token="valid_refresh_token",
+            client_id=None,
+            client_secret=None,
+            scope=None,
+        )
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.validate_refresh_token.return_value = {
+            "client_id": "test_client",
+            "scope": "read",
+            "idp_refresh_token": "idp_refresh_token",
+        }
+
+        with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
+            mock_handler.get_access_token_from_refresh_token.return_value = {
+                "access_token": "new_access_token",
+                "refresh_token": "new_refresh_token",
+                "expires_in": 7200,
+            }
+
+            result = await controller.handle_refresh_token_grant_pydantic(
+                token_request, oauth_service
+            )
+
+        assert result["access_token"] == "new_access_token"
+        oauth_service.validate_client.assert_not_called()
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_cursor_mode_skips_client_validation_client_credentials(
+        self, mock_settings
+    ):
+        """Client credentials grant: no client validation."""
+        mock_settings.COMPATIBLE_WITH_CURSOR = True
+
+        from legifrance_mcp.src.oauth.models import ClientCredentialsTokenRequest
+
+        token_request = ClientCredentialsTokenRequest(
+            grant_type="client_credentials",
+            client_id=None,
+            client_secret=None,
+            scope=None,
+        )
+
+        oauth_service = AsyncMock(spec=OAuthService)
+
+        result = await controller.handle_client_credentials_grant_pydantic(
+            token_request, oauth_service
+        )
+
+        assert result["access_token"] == "client_credentials_access_token_placeholder"
+        oauth_service.validate_client.assert_not_called()
+
+    def test_cursor_mode_makes_client_id_optional(self):
+        """With the flag on, token requests parse without a client_id."""
+        import importlib
+
+        import legifrance_mcp.src.oauth.models as models_module
+        from legifrance_mcp.src.settings import settings
+
+        original = settings.COMPATIBLE_WITH_CURSOR
+        try:
+            settings.COMPATIBLE_WITH_CURSOR = True
+            reloaded = importlib.reload(models_module)
+
+            request = reloaded.AuthorizationCodeTokenRequest(
+                grant_type="authorization_code",
+                code="code123",
+                redirect_uri="http://localhost:3000/callback",
+                code_verifier="verifier123",
+            )
+            assert request.client_id is None
+        finally:
+            settings.COMPATIBLE_WITH_CURSOR = original
+            # Reload once more with the flag back to its default so the
+            # shared module state matches the rest of the suite.
+            importlib.reload(models_module)

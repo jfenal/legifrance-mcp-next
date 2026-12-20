@@ -5,7 +5,7 @@ stdout is the JSON-RPC protocol channel, and any stray log line written
 there corrupts it for the calling client. An optional file handler can
 be added on top for persisting logs past the lifetime of the MCP
 client's process. See
-https://github.com/jfenal/legifrance-mcp/issues/16.
+https://github.com/jfenal/legifrance-mcp-next/issues/16.
 """
 
 import logging
@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
 
 import structlog
+
+from legifrance_mcp.utils.redaction import redact_event
 
 # HTTP clients
 HTTP_CLIENT_LOGGERS = {
@@ -25,17 +27,7 @@ HTTP_CLIENT_LOGGERS = {
     "httpx",
 }
 
-# AWS SDK
-AWS_LOGGERS = {
-    "botocore",
-    "botocore.client",
-    "botocore.credentials",
-    "botocore.httpsession",
-    "boto3",
-    "boto3.resources",
-}
-
-# MCP (custom platform)
+# MCP framework
 MCP_LOGGERS = {
     "fastmcp",
     "fastmcp.server",
@@ -46,41 +38,9 @@ MCP_LOGGERS = {
     "fastmcp.transports",
 }
 
-# ML/AI frameworks
-ML_AI_LOGGERS = {
-    "sentence_transformers",
-    "transformers",
-    "transformers.models",
-    "transformers.tokenization_utils",
-    "transformers.tokenization_utils_base",
-    "transformers.configuration_utils",
-    "transformers.modeling_utils",
-    "huggingface_hub",
-    "huggingface_hub.utils",
-    "langchain_huggingface",
-    "torch",
-    "torch.nn",
-}
-
-# Observability / telemetry
-OBSERVABILITY_LOGGERS = {
-    "langfuse",
-    "langfuse.client",
-    "langfuse.api",
-    "langfuse.callback",
-}
-
 # --- Aggregated Sets ---
 
-THIRD_PARTY_LOGGERS: Set[str] = (
-    HTTP_CLIENT_LOGGERS
-    | AWS_LOGGERS
-    | MCP_LOGGERS
-    | ML_AI_LOGGERS
-    | OBSERVABILITY_LOGGERS
-)
-
-ERROR_ONLY_LOGGERS: Set[str] = ML_AI_LOGGERS | OBSERVABILITY_LOGGERS
+THIRD_PARTY_LOGGERS: Set[str] = HTTP_CLIENT_LOGGERS | MCP_LOGGERS
 
 _LOGGING_CONFIGURED = False
 
@@ -96,7 +56,7 @@ def _clear_handlers(logger: logging.Logger) -> None:
 def _setup_logger(logger_name: str, level: str) -> None:
     logger = logging.getLogger(logger_name)
     _clear_handlers(logger)
-    logger.setLevel(logging.ERROR if logger_name in ERROR_ONLY_LOGGERS else level)
+    logger.setLevel(level)
     logger.propagate = True
 
 
@@ -104,6 +64,26 @@ def _configure_third_party_loggers(log_level: str) -> None:
     """Apply structured logging to selected third-party loggers."""
     for name in THIRD_PARTY_LOGGERS:
         _setup_logger(name, log_level)
+
+
+def _prepare_log_file(log_file: Optional[Union[str, Path]]) -> Optional[Path]:
+    """Prepare a log-file path, creating missing parent directories.
+
+    FileHandler opens the file immediately, so a nonexistent parent dir
+    would raise a bare OSError at startup. Create the parents first and
+    fail with a friendly, actionable message if that isn't possible.
+    """
+    if not log_file:
+        return None
+    path = Path(log_file)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise ValueError(
+            f"LOG_FILE_PATH is not usable: the directory {path.parent} "
+            f"could not be created ({e}). Check the path and permissions."
+        ) from e
+    return path
 
 
 def _configure_root_handlers(
@@ -132,8 +112,9 @@ def _configure_root_handlers(
     stderr_handler.setFormatter(formatter)
     root.addHandler(stderr_handler)
 
-    if log_file:
-        file_handler = logging.FileHandler(log_file)
+    log_path = _prepare_log_file(log_file)
+    if log_path:
+        file_handler = logging.FileHandler(log_path)
         file_handler.setLevel(logging.DEBUG)
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
@@ -151,10 +132,59 @@ def force_reconfigure_all_loggers(
     get_python_logger(log_level, log_file=log_file)
 
 
+def setup_logging(
+    log_level: str = "INFO", *, log_file: Optional[Union[str, Path]] = None
+) -> structlog.BoundLogger:
+    """Configure logging once, explicitly -- the single setup point.
+
+    The server entry point (src/main.py) calls this before anything else
+    logs, so PYTHON_LOG_LEVEL/LOG_FILE_PATH from settings always take
+    effect. Unlike `get_python_logger`'s auto-configuration fallback,
+    this always reconfigures: any import-time default configuration is
+    superseded, not latched in.
+
+    `log_file`: when given, also writes full-detail (DEBUG+) logs to
+    this path (missing parent dirs are created), independent of
+    `log_level` (which only governs the stderr/console handler).
+    """
+    global _LOGGING_CONFIGURED
+    log_level = log_level.upper()
+
+    _configure_root_handlers(log_level, log_file)
+
+    structlog.configure(
+        processors=[
+            structlog.stdlib.filter_by_level,
+            structlog.stdlib.add_logger_name,
+            structlog.stdlib.add_log_level,
+            structlog.stdlib.PositionalArgumentsFormatter(),
+            structlog.processors.TimeStamper(fmt="iso"),
+            structlog.processors.StackInfoRenderer(),
+            structlog.processors.format_exc_info,
+            redact_event,
+            structlog.processors.UnicodeDecoder(),
+            structlog.processors.JSONRenderer(),
+        ],
+        context_class=dict,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.stdlib.BoundLogger,
+        cache_logger_on_first_use=True,
+    )
+
+    _configure_third_party_loggers(log_level)
+    _LOGGING_CONFIGURED = True
+    return structlog.get_logger()
+
+
 def get_python_logger(
     log_level: str = "INFO", *, log_file: Optional[Union[str, Path]] = None
 ) -> structlog.BoundLogger:
     """Get a configured structlog logger.
+
+    If logging has not been explicitly configured yet (library imports,
+    direct app boot), this falls back to configuring with these defaults.
+    The server entry point calls `setup_logging()` first, which always
+    wins over this fallback.
 
     `log_file`: when given, also writes full-detail (DEBUG+) logs to
     this path, independent of `log_level` (which only governs the
@@ -165,27 +195,7 @@ def get_python_logger(
     log_level = log_level.upper()
 
     if not _LOGGING_CONFIGURED:
-        _configure_root_handlers(log_level, log_file)
-
-        structlog.configure(
-            processors=[
-                structlog.stdlib.filter_by_level,
-                structlog.stdlib.add_logger_name,
-                structlog.stdlib.add_log_level,
-                structlog.stdlib.PositionalArgumentsFormatter(),
-                structlog.processors.TimeStamper(fmt="iso"),
-                structlog.processors.StackInfoRenderer(),
-                structlog.processors.format_exc_info,
-                structlog.processors.UnicodeDecoder(),
-                structlog.processors.JSONRenderer(),
-            ],
-            context_class=dict,
-            logger_factory=structlog.stdlib.LoggerFactory(),
-            wrapper_class=structlog.stdlib.BoundLogger,
-            cache_logger_on_first_use=True,
-        )
-
-        _LOGGING_CONFIGURED = True
+        return setup_logging(log_level, log_file=log_file)
 
     _configure_third_party_loggers(log_level)
     return structlog.get_logger()
@@ -202,6 +212,7 @@ def get_uvicorn_log_config(
     detail (DEBUG+) logs to this path.
     """
     log_level = log_level.upper()
+    log_path = _prepare_log_file(log_file)
     default_formatter = {
         "()": "structlog.stdlib.ProcessorFormatter",
         "processor": structlog.processors.JSONRenderer(),
@@ -210,16 +221,21 @@ def get_uvicorn_log_config(
             structlog.processors.TimeStamper(fmt="iso"),
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
+            redact_event,
             structlog.processors.UnicodeDecoder(),
         ],
     }
 
-    handler_names = ["default"] + (["file"] if log_file else [])
+    handler_names = ["default"] + (["file"] if log_path else [])
+    access_handler_names = ["access"] + (["file"] if log_path else [])
 
-    def make_logger_config(names: List[str], level: str) -> Dict[str, Any]:
+    def make_logger_config(
+        names: List[str], level: str, handlers: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        bound_handlers = handlers if handlers is not None else handler_names
         return {
             name: {
-                "handlers": handler_names,
+                "handlers": bound_handlers,
                 "level": level,
                 "propagate": False,
             }
@@ -242,11 +258,11 @@ def get_uvicorn_log_config(
             "stream": "ext://sys.stderr",
         },
     }
-    if log_file:
+    if log_path:
         handlers["file"] = {
             "formatter": "default",
             "class": "logging.FileHandler",
-            "filename": str(log_file),
+            "filename": str(log_path),
             "level": "DEBUG",
         }
 
@@ -260,10 +276,9 @@ def get_uvicorn_log_config(
         "handlers": handlers,
         "loggers": {
             **make_logger_config(base_loggers, log_level),
-            **make_logger_config(access_loggers, log_level),
             **make_logger_config(
-                list(THIRD_PARTY_LOGGERS - ERROR_ONLY_LOGGERS), log_level
+                access_loggers, log_level, handlers=access_handler_names
             ),
-            **make_logger_config(list(ERROR_ONLY_LOGGERS), "ERROR"),
+            **make_logger_config(list(THIRD_PARTY_LOGGERS), log_level),
         },
     }

@@ -57,15 +57,7 @@ repos:
     hooks:
       - id: ruff
         args: [--fix]
-        exclude: ^tests/
       - id: ruff-format
-
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.16.1
-    hooks:
-      - id: mypy
-        args: [--ignore-missing-imports]
-        additional_dependencies: [types-requests]
 
   - repo: local
     hooks:
@@ -90,7 +82,7 @@ repos:
         exclude: ^tests/
 
   - repo: https://github.com/PyCQA/bandit
-    rev: 1.8.6
+    rev: 1.9.3
     hooks:
       - id: bandit
         args: [ "-ll" ] # only report medium/high severity

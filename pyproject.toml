@@ -11,10 +11,10 @@ allow-direct-references = true
 [project]
 name = "legifrance-mcp"
 version = "0.1.0"
-description = "A template for Model Context Protocol (MCP) server development"
+description = "MCP server for Légifrance (French legislation) and Judilibre case-law search"
 readme = "README.md"
 license = {text = "Apache-2.0"}
-keywords = ["mcp", "template", "server", "fastmcp", "fastapi"]
+keywords = ["mcp", "legifrance", "judilibre", "fastmcp", "fastapi", "legal"]
 requires-python = ">=3.12"
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -52,7 +52,6 @@ dev = [
     "pytest-asyncio==1.0.0",
     "pytest-cov==6.2.1",
     "ruff==0.12.2",
-    "mypy==1.16.1",
     "basedpyright==1.40.2",
     "pre-commit==4.2.0",
     "httpx==0.28.1",
@@ -60,18 +59,17 @@ dev = [
     "langchain_mcp_adapters==0.1.8",
     "langgraph==0.5.4",
     "bandit==1.9.3",
-    "safety",
-    "pydocstyle"
+    "pydocstyle==6.3.0",
 ]
 
 [project.scripts]
-legifrance-mcp = "legifrance_mcp.src.main:main"
+legifrance-mcp = "legifrance_mcp.src.main:run"
 
 [project.urls]
-Homepage = "https://github.com/jfenal/legifrance-mcp"
-Repository = "https://github.com/jfenal/legifrance-mcp"
-Issues = "https://github.com/jfenal/legifrance-mcp/issues"
-Changelog = "https://github.com/jfenal/legifrance-mcp/releases"
+Homepage = "https://github.com/jfenal/legifrance-mcp-next"
+Repository = "https://github.com/jfenal/legifrance-mcp-next"
+Issues = "https://github.com/jfenal/legifrance-mcp-next/issues"
+Changelog = "https://github.com/jfenal/legifrance-mcp-next/releases"
 
 [tool.ruff]
 target-version = "py312"
@@ -85,20 +83,6 @@ indent-style = "space"
 
 [tool.ruff.lint.isort]
 known-first-party = ["legifrance_mcp"]
-
-[tool.mypy]
-python_version = "3.12"
-ignore_missing_imports = true
-disallow_untyped_defs = false
-disallow_incomplete_defs = false
-check_untyped_defs = false
-disallow_untyped_decorators = false
-no_implicit_optional = true
-warn_redundant_casts = true
-warn_unused_ignores = true
-warn_no_return = true
-warn_unreachable = true
-strict_equality = true
 
 [tool.basedpyright]
 include = ["legifrance_mcp", "tests"]

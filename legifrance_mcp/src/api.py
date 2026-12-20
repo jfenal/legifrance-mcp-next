@@ -4,6 +4,8 @@ It initializes the FastAPI app, configures CORS middleware, and sets up
 the MCP server with appropriate transport protocols.
 """
 
+import importlib.metadata
+import json
 import webbrowser
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Callable, Optional
@@ -12,6 +14,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -20,9 +23,13 @@ from legifrance_mcp.src.oauth.handler import OAuth2Handler
 from legifrance_mcp.src.oauth.routes import register_oauth_routes
 from legifrance_mcp.src.oauth.service import OAuthService
 from legifrance_mcp.src.settings import settings
-from legifrance_mcp.utils.pylogger import get_python_logger
+from legifrance_mcp.utils.pylogger import setup_logging
 
-logger = get_python_logger(settings.PYTHON_LOG_LEVEL)
+# Direct-app-import entry (uvicorn legifrance_mcp.src.api:app): configure
+# logging here, since main() isn't involved. setup_logging() always
+# reconfigures, so any earlier import-time default configuration (modules
+# imported above) is superseded rather than latched in (issue #33).
+logger = setup_logging(settings.PYTHON_LOG_LEVEL, log_file=settings.LOG_FILE_PATH)
 
 server = LegifranceMCPServer()
 
@@ -82,6 +89,27 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(lifespan=lifespan)
 
+# Paths that must stay reachable without a Bearer token (OAuth discovery and
+# the auth flow itself, API docs, and the health probe). Single source of
+# truth shared by both authorization middlewares below -- keeping two copies
+# in sync was a drift hazard.
+PUBLIC_PATHS = frozenset(
+    {
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-authorization-server",
+        "/docs",
+        "/redoc",
+        "/openapi.json",
+        "/auth/authorize",
+        "/auth/token",
+        "/auth/revoke",
+        "/auth/introspect",
+        "/auth/register",
+        "/auth/callback/oidc",
+        "/health",
+    }
+)
+
 
 class AuthorizationMiddleware(BaseHTTPMiddleware):
     """Middleware to handle OAuth authorization for protected endpoints."""
@@ -91,24 +119,7 @@ class AuthorizationMiddleware(BaseHTTPMiddleware):
         if not settings.ENABLE_AUTH:
             return await call_next(request)
 
-        public_paths = {
-            "/.well-known/oauth-protected-resource",
-            "/.well-known/oauth-authorization-server",
-            "/docs",
-            "/redoc",
-            "/openapi.json",
-            "/auth/authorize",
-            "/auth/token",
-            "/auth/revoke",
-            "/auth/introspect",
-            "/auth/register",
-            "/auth/callback",
-            "/auth/callback/snowflake",
-            "/auth/callback/oidc",
-            "/health",
-        }
-
-        if request.url.path in public_paths:
+        if request.url.path in PUBLIC_PATHS:
             return await call_next(request)
 
         auth_header = request.headers.get("authorization")
@@ -122,7 +133,12 @@ class AuthorizationMiddleware(BaseHTTPMiddleware):
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        token_info = OAuth2Handler.verify_authorization_header(auth_header)
+        # Token introspection is synchronous (requests-based) network I/O.
+        # Run it in a worker thread so a slow IdP can't stall the event loop
+        # for every other in-flight request.
+        token_info = await run_in_threadpool(
+            OAuth2Handler.verify_authorization_header, auth_header
+        )
         if not token_info:
             logger.warning("Invalid token for protected route: %s", request.url.path)
             return Response(
@@ -143,41 +159,31 @@ class LocalDevelopmentAuthorizationMiddleware(BaseHTTPMiddleware):
         if not settings.USE_EXTERNAL_BROWSER_AUTH:
             return await call_next(request)
 
-        public_paths = {
-            "/.well-known/oauth-protected-resource",
-            "/.well-known/oauth-authorization-server",
-            "/docs",
-            "/redoc",
-            "/openapi.json",
-            "/auth/authorize",
-            "/auth/token",
-            "/auth/revoke",
-            "/auth/introspect",
-            "/auth/register",
-            "/auth/callback",
-            "/auth/callback/snowflake",
-            "/auth/callback/oidc",
-            "/health",
-        }
-
-        if request.url.path in public_paths:
+        if request.url.path in PUBLIC_PATHS:
             return await call_next(request)
         if request.method == "POST" and request.url.path in {"/mcp", "/mcp/"}:
+            # Only enforce auth on tools/call — allow tools/list so agents can
+            # discover tools without a token. Reading the body here consumes
+            # the ASGI receive stream, so it must be replayed for whatever
+            # runs downstream (BaseHTTPMiddleware caches the body it saw --
+            # _CachedRequest -- but rebuild the request explicitly so the
+            # replay doesn't depend on that starlette implementation detail).
             try:
                 body_bytes = await request.body()
-                import json
-
-                body = json.loads(body_bytes)
-                # Only enforce auth on tools/call — allow tools/list so agents can discover tools without a token.
-                if body.get("method") == "tools/call":
-
-                    async def receive():
-                        return {"type": "http.request", "body": body_bytes}
-
-                    request = Request(request.scope, receive)
-                else:
-                    return await call_next(request)
             except Exception:
+                return await call_next(request)
+
+            async def receive():
+                return {"type": "http.request", "body": body_bytes}
+
+            request = Request(request.scope, receive)
+
+            try:
+                body = json.loads(body_bytes)
+            except Exception:
+                return await call_next(request)
+
+            if body.get("method") != "tools/call":
                 return await call_next(request)
         else:
             return await call_next(request)
@@ -236,7 +242,7 @@ def _get_session_secret() -> str:
     if settings.SESSION_SECRET:
         return settings.SESSION_SECRET
 
-    if getattr(settings, "ENVIRONMENT", "").lower() == "production":
+    if settings.ENVIRONMENT.lower() == "production":
         raise ValueError(
             "SESSION_SECRET must be explicitly set in production environment. "
             "Generate a secure random key and set the SESSION_SECRET environment variable."
@@ -262,6 +268,21 @@ app.add_middleware(
 )
 
 
+_DISTRIBUTION_NAME = "legifrance-mcp"
+
+
+def _get_server_version() -> str:
+    """Resolve the version from the installed package metadata.
+
+    Keeps /health honest: the version lives in pyproject.toml alone instead
+    of a hardcoded literal that drifts out of sync with releases.
+    """
+    try:
+        return importlib.metadata.version(_DISTRIBUTION_NAME)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
 @app.get("/health")
 async def health_check():
     """Health check endpoint for the MCP server."""
@@ -271,7 +292,7 @@ async def health_check():
             "status": "healthy",
             "service": "legifrance-mcp",
             "transport_protocol": settings.MCP_TRANSPORT_PROTOCOL,
-            "version": "0.1.0",
+            "version": _get_server_version(),
         },
     )
 
@@ -279,7 +300,7 @@ async def health_check():
 def get_host() -> str:
     """Determine the HOST for OAuth discovery endpoints."""
     safe_default = "http://localhost:5001"
-    endpoint = getattr(settings, "MCP_HOST_ENDPOINT", None) or safe_default
+    endpoint = settings.MCP_HOST_ENDPOINT or safe_default
     try:
         callback_uri = urlparse(endpoint)
         # Validate that scheme and netloc are present and scheme is http or https
@@ -313,7 +334,6 @@ async def well_known_oauth_protected_resource():
     return {
         "resource": host,
         "authorization_servers": [host],
-        "scopes_supported": ["snowflake-mcp-server"],
         "registration_endpoint": f"{host}/auth/register",
         "bearer_methods_supported": ["header"],
         "revocation_endpoint": f"{host}/auth/revoke",
@@ -338,7 +358,6 @@ async def well_known_oauth_authorization_server():
         "authorization_endpoint": f"{host}/auth/authorize",
         "token_endpoint": f"{host}/auth/token",
         "registration_endpoint": f"{host}/auth/register",
-        "scopes_supported": ["dataverse-console"],
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": [

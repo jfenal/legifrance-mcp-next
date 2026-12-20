@@ -48,8 +48,9 @@ class TestRfc7662Introspector:
         )
         result = introspector.introspect("token123")
 
-        assert result["active"] is False
-        assert "Introspection failed" in result["error"]
+        assert result == {"active": False}
+        # Exception internals (hostnames, URLs) must not leak to the caller.
+        assert "error" not in result
 
 
 class TestTokenInfoNormalizeResponse:
@@ -126,8 +127,9 @@ class TestTokenInfoIntrospector:
         )
         result = introspector.introspect("bad-token")
 
-        assert result["active"] is False
-        assert "Introspection failed" in result["error"]
+        assert result == {"active": False}
+        # Exception internals (hostnames, URLs) must not leak to the caller.
+        assert "error" not in result
 
     @patch("legifrance_mcp.src.oauth.introspection.httpx.get")
     def test_introspect_unexpected_error(self, mock_get):
@@ -141,8 +143,9 @@ class TestTokenInfoIntrospector:
         )
         result = introspector.introspect("ya29.test")
 
-        assert result["active"] is False
-        assert "Unexpected error" in result["error"]
+        assert result == {"active": False}
+        # Exception internals must not leak to the caller.
+        assert "error" not in result
 
 
 class TestCreateTokenIntrospector:

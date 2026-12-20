@@ -1,37 +1,23 @@
 """Judicial case-law search tool for the Legifrance MCP Server.
 
 Searches the JURI database (Cour de cassation and other judicial courts)
-via pylegifrance.fonds.juri.JuriAPI.
+via pylegifrance.fonds.juri.JuriAPI. The search plumbing is shared with
+the administrative (CETAT) tool via legifrance_client.search_juri.
 """
 
 from typing import Any, Dict, List, Optional
 
-from pylegifrance.fonds.juri import JuriAPI
-from pylegifrance.models.juri.search import SearchRequest as JuriSearchRequest
-
-from legifrance_mcp.src.legifrance_client import (
-    MAX_PAGE_SIZE,
-    clamp_page_size,
-    format_results,
-    get_legifrance_client,
-    normalize_type_recherche,
-)
+from legifrance_mcp.src.legifrance_client import search_juri
 from legifrance_mcp.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
 
 # Historical tool parameter names differ from pylegifrance's own
-# JuriSearchRequest field names.
-_JURI_ARG_MAP = {
-    "search": "search",
+# JuriSearchRequest field names; fond-specific extras on top of the
+# shared JURI_ARG_MAP base.
+_ARG_MAP = {
     "publication_bulletin": "publication_bulletin",
-    "sort": "sort",
-    "champ": "field",
-    "type_recherche": "search_type",
-    "proximite": "proximity",
     "juridiction_judiciaire": "juridiction_judiciaire",
-    "page_size": "page_size",
-    "juri_keys": "keys",
 }
 
 
@@ -43,7 +29,8 @@ async def rechercher_jurisprudence_judiciaire(
     type_recherche: Optional[str] = None,
     proximite: Optional[int] = None,
     page_size: Optional[int] = None,
-    fetch_all: bool = False,
+    page: Optional[int] = None,
+    largest_page: bool = False,
     juri_keys: Optional[List[str]] = None,
     juridiction_judiciaire: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
@@ -53,7 +40,7 @@ async def rechercher_jurisprudence_judiciaire(
     DISPLAY_NAME=Recherche de jurisprudence judiciaire
     USECASE=Trouver des décisions de justice judiciaires (Cour de cassation, cours d'appel) par mots-clés ou numéro d'affaire. Ne couvre PAS le contentieux administratif/fiscal (Conseil d'État) : utiliser rechercher_jurisprudence_administrative pour cela
     INSTRUCTIONS=1. Fournir les termes ou numéro d'affaire, 2. Affiner avec champ/type_recherche/juridiction_judiciaire/sort si besoin
-    INPUT_DESCRIPTION=search (termes ou numéro d'affaire), publication_bulletin (['T'] ou ['F']), sort ("PERTINENCE"/"DATE_DESC"/"DATE_ASC"), champ, type_recherche, proximite, page_size (max 20), fetch_all, juri_keys (champs à extraire), juridiction_judiciaire (liste de juridictions)
+    INPUT_DESCRIPTION=search (termes ou numéro d'affaire, requis et non vide), publication_bulletin (['T'] ou ['F']), sort ("PERTINENCE"/"DATE_DESC"/"DATE_ASC"), champ, type_recherche (UN_DES_MOTS/EXACTE/TOUS_LES_MOTS_DANS_UN_CHAMP/AUCUN_DES_MOTS/AUCUNE_CORRESPONDANCE_A_CETTE_EXPRESSION), proximite (1-100), page_size (max 20), page (numéro de page, 1-based, défaut 1), largest_page (utiliser la taille de page maximale), juri_keys (champs à extraire), juridiction_judiciaire (liste de juridictions)
     OUTPUT_DESCRIPTION=Dictionnaire avec status, décisions formatées en Markdown, et message
     EXAMPLES=rechercher_jurisprudence_judiciaire("rupture brutale des relations commerciales établies", sort="DATE_DESC")
     PREREQUISITES=None
@@ -64,8 +51,10 @@ async def rechercher_jurisprudence_judiciaire(
     Returns:
         Dict[str, Any]: status, décisions formatées en Markdown, et message.
     """
-    try:
-        arguments: Dict[str, Any] = {
+    return search_juri(
+        fond="JURI",
+        operation="rechercher_jurisprudence_judiciaire",
+        arguments={
             "search": search,
             "publication_bulletin": publication_bulletin,
             "sort": sort,
@@ -74,45 +63,11 @@ async def rechercher_jurisprudence_judiciaire(
             "proximite": proximite,
             "juridiction_judiciaire": juridiction_judiciaire,
             "page_size": page_size,
+            "page": page,
+            "largest_page": largest_page,
             "juri_keys": juri_keys,
-        }
-        kwargs: Dict[str, Any] = {
-            new_key: arguments[old_key]
-            for old_key, new_key in _JURI_ARG_MAP.items()
-            if arguments.get(old_key) is not None
-        }
-        if "search_type" in kwargs:
-            kwargs["search_type"] = normalize_type_recherche(kwargs["search_type"])
-        # JuriSearchRequest.fetch_all is never read by JuriAPI.search(); request
-        # the largest single page instead.
-        if fetch_all:
-            kwargs["page_size"] = MAX_PAGE_SIZE
-        elif "page_size" in kwargs:
-            kwargs["page_size"] = clamp_page_size(kwargs["page_size"])
-
-        query = JuriSearchRequest(**kwargs)
-        results = JuriAPI(get_legifrance_client()).search(query)
-
-        if not results:
-            return {
-                "status": "success",
-                "operation": "rechercher_jurisprudence_judiciaire",
-                "result": "Aucun résultat.",
-                "message": "Aucune décision trouvée pour cette recherche.",
-            }
-
-        return {
-            "status": "success",
-            "operation": "rechercher_jurisprudence_judiciaire",
-            "result": format_results(results, lambda d: d.to_markdown()),
-            "message": f"{len(results)} résultat(s) trouvé(s).",
-        }
-
-    except Exception as e:
-        logger.error(f"Error in rechercher_jurisprudence_judiciaire tool: {e}")
-        return {
-            "status": "error",
-            "operation": "rechercher_jurisprudence_judiciaire",
-            "error": str(e),
-            "message": "Échec de la recherche de jurisprudence.",
-        }
+        },
+        arg_map=_ARG_MAP,
+        search_error_message="Fournir des termes de recherche ou un numéro d'affaire.",
+        failure_message="Échec de la recherche de jurisprudence.",
+    )

@@ -55,14 +55,17 @@ class Rfc7662Introspector(TokenIntrospector):
             )
             response.raise_for_status()
             data = response.json()
-            logger.debug(f"Token introspection response: {data}")
+            # Log only the active flag: the payload carries token claims (PII).
+            logger.debug("Token introspection completed: active=%s", data.get("active"))
             return data
         except httpx.HTTPError as e:
+            # Exception text (hostnames, URLs) must not reach the response --
+            # it is returned verbatim to the introspect endpoint's caller.
             logger.error(f"Token introspection failed: {e}")
-            return {"active": False, "error": f"Introspection failed: {e}"}
+            return {"active": False}
         except Exception as e:
             logger.error(f"Unexpected error during token introspection: {e}")
-            return {"active": False, "error": f"Unexpected error: {e}"}
+            return {"active": False}
 
 
 class TokenInfoIntrospector(TokenIntrospector):
@@ -117,14 +120,17 @@ class TokenInfoIntrospector(TokenIntrospector):
             )
             response.raise_for_status()
             data = self.normalize_response(response.json(), self.client_id)
-            logger.debug(f"Token introspection response: {data}")
+            # Log only the active flag: the payload carries token claims (PII).
+            logger.debug("Token introspection completed: active=%s", data.get("active"))
             return data
         except httpx.HTTPError as e:
+            # Exception text (hostnames, URLs) must not reach the response --
+            # it is returned verbatim to the introspect endpoint's caller.
             logger.error(f"Token introspection failed: {e}")
-            return {"active": False, "error": f"Introspection failed: {e}"}
+            return {"active": False}
         except Exception as e:
             logger.error(f"Unexpected error during token introspection: {e}")
-            return {"active": False, "error": f"Unexpected error: {e}"}
+            return {"active": False}
 
 
 def create_token_introspector(

@@ -8,6 +8,7 @@ This module provides HTTP endpoints for OAuth 2.0 operations including:
 """
 
 import base64
+import hmac
 from typing import Any, Dict
 from urllib.parse import urlencode, urlparse
 
@@ -56,9 +57,46 @@ async def handle_callback(request: Request, oauth_service: OAuthService) -> Resp
             },
         )
 
-    token_set_from_code = OAuth2Handler.get_access_token_from_authorization_code_flow(
-        code, state
-    )
+    user_details = request.session.get("user_details")
+    if not user_details:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_request",
+                "error_description": "Missing session data",
+            },
+        )
+
+    # Login-CSRF check: the state echoed back by the IdP must match the one
+    # generated at authorize time and stored in the session. Without this the
+    # check below would compare the callback's own state against itself.
+    idp_state = user_details.get("idp_state")
+    if not idp_state or not hmac.compare_digest(str(idp_state), str(state)):
+        logger.warning("OAuth callback state mismatch - possible CSRF attempt")
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_request",
+                "error_description": "State mismatch",
+            },
+        )
+
+    try:
+        token_set_from_code = (
+            OAuth2Handler.get_access_token_from_authorization_code_flow(code, state)
+        )
+    except Exception as e:
+        # The IdP may reject the code (expired, already redeemed, provider
+        # outage) or the network may fail. Report a clean error instead of
+        # leaking exception internals or crashing with an unhandled 500.
+        logger.error(f"OAuth callback token exchange failed: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": "server_error",
+                "error_description": "Token exchange with identity provider failed",
+            },
+        )
 
     logger.debug("Access token obtained successfully")
 
@@ -77,18 +115,18 @@ async def handle_callback(request: Request, oauth_service: OAuthService) -> Resp
                 },
             )
 
-    user_details = request.session.get("user_details")
-    if not user_details:
+    code_from_session = user_details.get("auth_code")
+    state_from_session = user_details.get("state")
+    redirect_uri_from_session = user_details.get("redirect_uri")
+
+    if not code_from_session or not redirect_uri_from_session:
         raise HTTPException(
             status_code=400,
             detail={
                 "error": "invalid_request",
-                "error_description": "Missing session data",
+                "error_description": "Incomplete session data",
             },
         )
-    code_from_session = user_details.get("auth_code")
-    state_from_session = user_details.get("state")
-    redirect_uri_from_session = user_details.get("redirect_uri")
 
     await oauth_service.add_token_to_code(code_from_session, token_set_from_code)
 
@@ -140,7 +178,11 @@ async def handle_authorize(request: Request, oauth_service: OAuthService) -> Res
                 },
             )
 
-        client = await oauth_service.validate_client(client_id)
+        # Authorize identifies the client by id only -- no client secret is
+        # (or may be) presented at this step in the auth-code + PKCE flow, so
+        # this is a lookup, not an authentication. Secret enforcement happens
+        # at the token endpoint via validate_client().
+        client = await oauth_service.resolve_client(client_id)
         if not client:
             raise HTTPException(
                 status_code=400,
@@ -179,7 +221,10 @@ async def handle_authorize(request: Request, oauth_service: OAuthService) -> Res
             "state": state,
         }
 
-        authorization_url, state = OAuth2Handler.get_authorization_url()
+        # Persist the IdP-generated state in the session so the callback can
+        # verify the state echoed back by the IdP (login-CSRF protection).
+        authorization_url, idp_state = OAuth2Handler.get_authorization_url()
+        request.session["user_details"]["idp_state"] = idp_state
 
         return RedirectResponse(url=authorization_url, status_code=302)
 
@@ -238,7 +283,13 @@ async def handle_token(request: Request, oauth_service: OAuthService) -> Dict[st
         if grant_type == "authorization_code":
             try:
                 auth_code_request = AuthorizationCodeTokenRequest(**request_data)
-                logger.info(f"Token request: {auth_code_request}")
+                # Log only non-sensitive identifiers: the full request repr
+                # would include client_secret, code, and code_verifier.
+                logger.info(
+                    "Token request: grant_type=%s client_id=%s",
+                    auth_code_request.grant_type,
+                    auth_code_request.client_id,
+                )
                 return await handle_authorization_code_grant(
                     auth_code_request, oauth_service
                 )
@@ -305,8 +356,11 @@ async def handle_authorization_code_grant(
     token_request: AuthorizationCodeTokenRequest, oauth_service: OAuthService
 ) -> Dict[str, Any]:
     """Handle authorization code grant with Pydantic validation."""
-    # Validate the authorization code
-    code_data = await oauth_service.validate_authorization_code(token_request.code)
+    # Consume the authorization code atomically (fetch-and-delete in one
+    # statement), so concurrent redemptions of the same code cannot both
+    # succeed -- the former validate-then-delete sequence left a window
+    # in which both callers passed validation.
+    code_data = await oauth_service.consume_authorization_code(token_request.code)
 
     if not code_data:
         raise HTTPException(
@@ -362,10 +416,7 @@ async def handle_authorization_code_grant(
                 },
             )
 
-    # Mark the code as used
-    await oauth_service.mark_code_as_used(token_request.code)
-
-    # Return OAuth response with Snowflake tokens if available
+    # Return OAuth response with IdP tokens if available
     oauth_response = {
         "access_token": "oauth_access_token_placeholder",
         "token_type": "Bearer",
@@ -373,14 +424,24 @@ async def handle_authorization_code_grant(
         "scope": code_data.get("scope", "read"),
     }
 
-    # Include Snowflake tokens if available from the code
-    snowflake_tokens = code_data.get("snowflake_token", {})
-    if snowflake_tokens:
-        oauth_response["access_token"] = snowflake_tokens.get(
+    # Include IdP tokens if available from the code
+    idp_tokens = code_data.get("idp_token") or {}
+    if idp_tokens:
+        oauth_response["access_token"] = idp_tokens.get(
             "access_token", oauth_response["access_token"]
         )
-        if "refresh_token" in snowflake_tokens:
-            oauth_response["refresh_token"] = snowflake_tokens.get("refresh_token")
+        idp_refresh_token = idp_tokens.get("refresh_token")
+        if idp_refresh_token:
+            oauth_response["refresh_token"] = idp_refresh_token
+            # Persist the IdP refresh token so the refresh grant can
+            # exchange it later. Nothing was stored before, so the refresh
+            # grant could never refresh anything and always fell through
+            # to a placeholder response.
+            await oauth_service.store_idp_refresh_token(
+                code_data["client_id"],
+                idp_refresh_token,
+                code_data.get("scope"),
+            )
 
     return oauth_response
 
@@ -424,36 +485,66 @@ async def handle_refresh_token_grant_pydantic(
                 },
             )
 
-    # Use Snowflake refresh token if available
-    snowflake_refresh_token = refresh_data.get("snowflake_refresh_token")
-    if snowflake_refresh_token:
-        try:
-            snowflake_token_response = (
-                OAuth2Handler.get_access_token_from_refresh_token(
-                    snowflake_refresh_token
-                )
-            )
-            oauth_response = {
-                "access_token": snowflake_token_response.get("access_token"),
-                "token_type": "Bearer",
-                "expires_in": snowflake_token_response.get("expires_in", 3600),
-                "scope": token_request.scope or refresh_data.get("scope", "read"),
-            }
-            if "refresh_token" in snowflake_token_response:
-                oauth_response["refresh_token"] = snowflake_token_response.get(
-                    "refresh_token"
-                )
-            return oauth_response
-        except Exception as e:
-            logger.error(f"Failed to refresh Snowflake token: {e}")
+    # Exchange the IdP refresh token stored at authorization-code time.
+    idp_refresh_token = refresh_data.get("idp_refresh_token")
+    if not idp_refresh_token:
+        # Nothing to exchange (legacy row stored before the linkage
+        # existed): the client must re-authenticate. Returning a
+        # placeholder token here would hand the client a credential that
+        # works with nothing.
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_grant",
+                "error_description": "Refresh token cannot be exchanged; re-authentication required",
+            },
+        )
 
-    # Fallback response
-    return {
-        "access_token": "refreshed_access_token_placeholder",
+    try:
+        idp_token_response = OAuth2Handler.get_access_token_from_refresh_token(
+            idp_refresh_token
+        )
+    except Exception as e:
+        logger.error(f"Failed to refresh token with identity provider: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_grant",
+                "error_description": "Refresh failed; re-authentication required",
+            },
+        ) from e
+
+    new_access_token = idp_token_response.get("access_token")
+    if not new_access_token:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_grant",
+                "error_description": "Refresh failed; re-authentication required",
+            },
+        )
+
+    oauth_response = {
+        "access_token": new_access_token,
         "token_type": "Bearer",
-        "expires_in": 3600,
+        "expires_in": idp_token_response.get("expires_in", 3600),
         "scope": token_request.scope or refresh_data.get("scope", "read"),
     }
+
+    # Rotate: the IdP issues a new refresh token; persist it and
+    # invalidate the presented one so it cannot be replayed. If the IdP
+    # does not rotate, the stored row stays valid for the next refresh.
+    new_idp_refresh_token = idp_token_response.get("refresh_token")
+    if new_idp_refresh_token:
+        oauth_response["refresh_token"] = new_idp_refresh_token
+        await oauth_service.rotate_refresh_token(
+            token_request.refresh_token,
+            refresh_data["client_id"],
+            new_idp_refresh_token,
+            refresh_data.get("scope"),
+        )
+
+    return oauth_response
 
 
 async def handle_client_credentials_grant_pydantic(
@@ -613,6 +704,103 @@ async def handle_introspect(
         raise
     except Exception as e:
         logger.error(f"OAuth introspect error: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "server_error",
+                "error_description": "Internal server error",
+            },
+        )
+
+
+async def handle_revoke(request: Request, oauth_service: OAuthService) -> Response:
+    """Handle OAuth token revocation (RFC 7009).
+
+    Always responds 200 -- even for an unknown or already-invalid token --
+    so the endpoint cannot be used to probe token validity. Client
+    authentication is optional (discovery advertises ``none``); when
+    credentials are supplied they are validated like every other endpoint.
+    """
+    try:
+        # Handle different content types (mirrors handle_introspect).
+        content_type = request.headers.get("content-type", "")
+
+        if content_type and content_type.startswith("application/json"):
+            form_dict = await request.json()
+        else:
+            try:
+                form_data = await request.form()
+                form_dict = dict(form_data)
+            except Exception:
+                # Fallback to query params
+                form_dict = dict(request.query_params)
+
+        token = form_dict.get("token")
+        token = token if isinstance(token, str) else None
+
+        if not token:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "invalid_request",
+                    "error_description": "Missing token parameter",
+                },
+            )
+
+        raw_hint = form_dict.get("token_type_hint")
+        token_type_hint = raw_hint if isinstance(raw_hint, str) else None
+
+        # Optional client authentication. Discovery advertises
+        # client_secret_basic / client_secret_post / none, so an unauthenticated
+        # request is allowed; supplied credentials must still be valid.
+        auth_header = request.headers.get("authorization")
+        if auth_header and auth_header.startswith("Basic "):
+            try:
+                credentials = base64.b64decode(auth_header[6:]).decode("utf-8")
+                client_id, client_secret = credentials.split(":", 1)
+            except (ValueError, UnicodeDecodeError):
+                raise HTTPException(
+                    status_code=401,
+                    detail={
+                        "error": "invalid_client",
+                        "error_description": "Invalid client credentials",
+                    },
+                )
+            if not await oauth_service.validate_client(client_id, client_secret):
+                raise HTTPException(
+                    status_code=401,
+                    detail={
+                        "error": "invalid_client",
+                        "error_description": "Invalid client credentials",
+                    },
+                )
+        else:
+            raw_client_id = form_dict.get("client_id")
+            raw_client_secret = form_dict.get("client_secret")
+            # A multipart form field can technically carry an uploaded file
+            # instead of plain text; neither is ever a valid credential.
+            client_id = raw_client_id if isinstance(raw_client_id, str) else None
+            client_secret = (
+                raw_client_secret if isinstance(raw_client_secret, str) else None
+            )
+            if client_id is not None:
+                if not await oauth_service.validate_client(client_id, client_secret):
+                    raise HTTPException(
+                        status_code=401,
+                        detail={
+                            "error": "invalid_client",
+                            "error_description": "Invalid client credentials",
+                        },
+                    )
+
+        await oauth_service.revoke_token(token, token_type_hint)
+        # RFC 7009: always 200, regardless of whether the token existed.
+        return Response(status_code=200)
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"OAuth revoke error: {e}")
         raise HTTPException(
             status_code=500,
             detail={

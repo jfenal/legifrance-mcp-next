@@ -6,6 +6,7 @@ os.getenv() directly.
 """
 
 import unicodedata
+from typing import Any, Dict
 
 from pylegifrance import ApiConfig, LegifranceClient
 from pylegifrance.config import (
@@ -19,9 +20,20 @@ from pylegifrance.fonds.judilibre import (
     JUDILIBRE_SANDBOX_URL,
     JudilibreClient,
 )
+from pylegifrance.fonds.juri import JuriAPI
 from pylegifrance.models.code.enum import NomCode, TypeChampCode
+from pylegifrance.models.generated.model import TypeChamp, TypeRecherche
+from pylegifrance.models.juri.search import SearchRequest as JuriSearchRequest
 
+from legifrance_mcp.src.rate_limit import (
+    judilibre_limiter,
+    legifrance_limiter,
+    wrap_with_rate_limit,
+)
 from legifrance_mcp.src.settings import settings
+from legifrance_mcp.utils.pylogger import get_python_logger
+
+logger = get_python_logger()
 
 _legifrance_client: LegifranceClient | None = None
 _judilibre_client: JudilibreClient | None = None
@@ -41,7 +53,7 @@ def _api_config() -> ApiConfig:
     )
     return ApiConfig(
         client_id=settings.LEGIFRANCE_OAUTH_ID,
-        client_secret=settings.LEGIFRANCE_OAUTH_SECRET,
+        client_secret=settings.LEGIFRANCE_OAUTH_SECRET.get_secret_value(),
         token_url=token_url,
         api_url=api_url,
     )
@@ -56,7 +68,12 @@ def get_legifrance_client() -> LegifranceClient:
     """
     global _legifrance_client
     if _legifrance_client is None:
-        _legifrance_client = LegifranceClient(_api_config())
+        client = LegifranceClient(_api_config())
+        # Enforce the shared 2 req/s PISTE quota at the HTTP boundary, so
+        # every Légifrance-backed tool (and every HTTP request a single
+        # tool call makes) draws from the same sliding window.
+        client.call_api = wrap_with_rate_limit(client.call_api, legifrance_limiter)
+        _legifrance_client = client
     return _legifrance_client
 
 
@@ -73,9 +90,14 @@ def get_judilibre_client() -> JudilibreClient:
         if not settings.JUDILIBRE_API_KEY:
             raise ValueError("JUDILIBRE_API_KEY doit être défini")
         api_url = _JUDILIBRE_URLS.get(settings.PISTE_ENV, JUDILIBRE_SANDBOX_URL)
-        _judilibre_client = JudilibreClient(
+        client = JudilibreClient(
             _api_config(), key_id=settings.JUDILIBRE_API_KEY, api_url=api_url
         )
+        # Judilibre has the looser 20 req/s PISTE quota, but it gets its
+        # own shared window so concurrent Judilibre calls still can't
+        # overshoot it.
+        client.get = wrap_with_rate_limit(client.get, judilibre_limiter)
+        _judilibre_client = client
     return _judilibre_client
 
 
@@ -122,6 +144,68 @@ def normalize_type_recherche(value: str | None) -> str | None:
     return _TYPE_RECHERCHE_MAP.get(value, value)
 
 
+def is_valid_type_recherche(value: str) -> bool:
+    """True if value (or its legacy alias) maps to a valid TypeRecherche."""
+    return normalize_type_recherche(value) in VALID_TYPES_RECHERCHE
+
+
+def type_recherche_error(value: str) -> str:
+    """Actionable rejection message for an invalid type_recherche value."""
+    return (
+        f"type_recherche invalide: {value!r}. Valeurs valides: "
+        f"{', '.join(VALID_TYPES_RECHERCHE)}"
+    )
+
+
+def ok(operation: str, result: str, message: str) -> Dict[str, Any]:
+    """Builds the standard success result dict shared by every tool.
+
+    Preserves the exact shape tools have always returned:
+    ``{status, operation, result, message}`` in that order.
+    """
+    return {
+        "status": "success",
+        "operation": operation,
+        "result": result,
+        "message": message,
+    }
+
+
+def err(operation: str, error: str, message: str) -> Dict[str, Any]:
+    """Builds the standard error result dict shared by every tool.
+
+    Preserves the exact shape tools have always returned:
+    ``{status, operation, error, message}`` in that order.
+    """
+    return {
+        "status": "error",
+        "operation": operation,
+        "error": error,
+        "message": message,
+    }
+
+
+def format_article(article: Any) -> str:
+    """Formats a single Code article as Markdown.
+
+    Shared by the search tools and get_article -- previously a private
+    cross-module import.
+    """
+    lines = [f"## {article.code_name or ''} — art. {article.number}".strip()]
+    if article.title:
+        lines.append(f"**Titre**: {article.title}")
+    if article.legal_status:
+        lines.append(f"**État**: {article.legal_status}")
+    if article.version_date:
+        lines.append(f"**Version du**: {article.version_date.strftime('%d/%m/%Y')}")
+    if article.url:
+        lines.append(f"**URL**: {article.url}")
+    lines.append("")
+    if article.content:
+        lines.append(article.content)
+    return "\n".join(lines)
+
+
 def truncate(text: str, limit: int = MAX_CHARS_PER_RESULT) -> str:
     """Caps a single result's length to stay within an LLM caller's context budget.
 
@@ -136,13 +220,22 @@ def truncate(text: str, limit: int = MAX_CHARS_PER_RESULT) -> str:
     )
 
 
-def format_results(results: list, to_text) -> str:
+def format_results(
+    results: list,
+    to_text,
+    page: int | None = None,
+    page_size: int | None = None,
+) -> str:
     """Formats a list of results as Markdown, bounded in count and size.
 
     Caps both the number of results and each result's length so a broad
     search doesn't flood the calling LLM's context budget. A single
     result gets the larger single-document budget instead of the
     per-result one, since there's no sibling result to leave room for.
+
+    When ``page``/``page_size`` are provided (paginated searches), the
+    hidden-results note also states which page is shown and that more
+    pages may exist, so the caller knows it can ask for the next one.
     """
     limited = results[:MAX_RESULTS_PER_RESPONSE]
     limit = MAX_CHARS_SINGLE_DOCUMENT if len(limited) == 1 else MAX_CHARS_PER_RESULT
@@ -152,19 +245,60 @@ def format_results(results: list, to_text) -> str:
     if remaining > 0:
         output += (
             f"\n\n*({remaining} résultat(s) supplémentaire(s) non affiché(s) "
-            "— affinez votre recherche pour réduire le nombre de résultats)*"
+            "— affinez votre recherche pour réduire le nombre de résultats"
         )
+        if page is not None:
+            output += f", page {page} affichée"
+            if page_size is not None and page_size >= MAX_RESULTS_PER_RESPONSE:
+                output += ", d'autres pages peuvent exister (utilisez page pour les consulter)"
+        output += ")*"
     return output
 
 
 def clamp_page_size(value: int | None) -> int | None:
-    """Caps a caller-requested page_size to avoid unbounded upstream fan-out.
+    """Clamps a caller-requested page_size to [1, MAX_PAGE_SIZE].
 
-    A single tool call can't request more than MAX_PAGE_SIZE results.
+    A single tool call can't request more than MAX_PAGE_SIZE results, and
+    a zero/negative page_size is always a caller mistake (upstream models
+    enforce ge=1), so it is raised to the minimum instead of passing
+    through.
     """
     if value is None:
         return None
-    return min(value, MAX_PAGE_SIZE)
+    return max(1, min(value, MAX_PAGE_SIZE))
+
+
+# Légifrance's JURI search model itself constrains proximity to [1, 100]
+# (Ge=1/Le=100); the other search models accept anything, where negative
+# or absurd values are always a caller mistake. Clamped uniformly.
+MAX_PROXIMITE = 100
+
+
+def clamp_proximity(value: int | None) -> int | None:
+    """Clamps a caller-requested proximity to [1, MAX_PROXIMITE]."""
+    if value is None:
+        return None
+    return max(1, min(value, MAX_PROXIMITE))
+
+
+# Page numbers are 1-based. Unlike page_size/proximity (silently clamped
+# because the upstream models enforce ranges), an invalid page is always a
+# caller mistake with no sensible fallback -- rejected with an actionable
+# message instead of being silently corrected.
+def clamp_page(value: int | None) -> int | None:
+    """Validates a caller-requested 1-based page number.
+
+    Returns ``value`` unchanged when valid (or ``None``), raises
+    ``ValueError`` otherwise. bool is explicitly rejected as a caller
+    mistake (``isinstance(True, int)`` would otherwise let it through).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"page invalide: {value!r}. Un entier >= 1 est attendu.")
+    if value < 1:
+        raise ValueError(f"page invalide: {value}. Le numéro de page commence à 1.")
+    return value
 
 
 CHAMP_TO_TYPE_CHAMP_CODE = {
@@ -173,3 +307,107 @@ CHAMP_TO_TYPE_CHAMP_CODE = {
     "TABLE": TypeChampCode.TABLE,
     "ARTICLE": TypeChampCode.ARTICLE,
 }
+
+# champ values accepted by rechercher_code: the four mapped above plus
+# NUM_ARTICLE, which is handled by the article_number() builder method.
+VALID_CODE_CHAMPS = [*CHAMP_TO_TYPE_CHAMP_CODE, "NUM_ARTICLE"]
+
+# Valid champ values for Loda text search (rechercher_dans_texte_legal).
+VALID_LODA_CHAMPS = [member.value for member in TypeChamp]
+
+# Canonical TypeRecherche values shared by the JURI and Loda search models.
+VALID_TYPES_RECHERCHE = [member.value for member in TypeRecherche]
+
+
+# Historical tool parameter names differ from pylegifrance's own
+# JuriSearchRequest field names. Shared by both JURI tools (JURI judicial
+# and CETAT administrative) -- the fond-specific extras extend this base.
+JURI_ARG_MAP = {
+    "search": "search",
+    "sort": "sort",
+    "champ": "field",
+    "type_recherche": "search_type",
+    "proximite": "proximity",
+    "page_size": "page_size",
+    "page": "page_number",
+    "juri_keys": "keys",
+}
+
+
+def search_juri(
+    fond: str,
+    operation: str,
+    arguments: Dict[str, Any],
+    arg_map: Dict[str, str] | None = None,
+    search_error_message: str = "Fournir des termes de recherche.",
+    failure_message: str = "Échec de la recherche de jurisprudence.",
+) -> Dict[str, Any]:
+    """Shared JURI/CETAT search plumbing for both jurisprudence tools.
+
+    ``arguments`` uses the historical tool parameter names (mapped to
+    pylegifrance's JuriSearchRequest fields via ``arg_map``, which extends
+    JURI_ARG_MAP with fond-specific entries). Validation failures and
+    exceptions both come back as the standard error dict; success comes
+    back formatted via format_results.
+    """
+    effective_map = {**JURI_ARG_MAP, **(arg_map or {})}
+    search = arguments.get("search")
+    if not search or not str(search).strip():
+        return err(
+            operation,
+            "search est requis et ne peut pas être vide.",
+            search_error_message,
+        )
+
+    type_recherche = arguments.get("type_recherche")
+    if type_recherche is not None and not is_valid_type_recherche(type_recherche):
+        return err(
+            operation,
+            type_recherche_error(type_recherche),
+            "Corriger type_recherche et relancer la recherche.",
+        )
+
+    try:
+        page = clamp_page(arguments.get("page"))
+        kwargs: Dict[str, Any] = {
+            new_key: arguments[old_key]
+            for old_key, new_key in effective_map.items()
+            if arguments.get(old_key) is not None
+        }
+        if "search_type" in kwargs:
+            kwargs["search_type"] = normalize_type_recherche(kwargs["search_type"])
+        if "proximity" in kwargs:
+            kwargs["proximity"] = clamp_proximity(kwargs["proximity"])
+        if page is not None:
+            kwargs["page_number"] = page
+        # JuriSearchRequest.fetch_all is never read by JuriAPI.search();
+        # request the largest single page instead.
+        if arguments.get("largest_page"):
+            kwargs["page_size"] = MAX_PAGE_SIZE
+        elif "page_size" in kwargs:
+            kwargs["page_size"] = clamp_page_size(kwargs["page_size"])
+
+        query = JuriSearchRequest(fond=fond, **kwargs)
+        results = JuriAPI(get_legifrance_client()).search(query)
+
+        if not results:
+            return ok(
+                operation,
+                "Aucun résultat.",
+                "Aucune décision trouvée pour cette recherche.",
+            )
+
+        return ok(
+            operation,
+            format_results(
+                results,
+                lambda d: d.to_markdown(),
+                page=page or 1,
+                page_size=kwargs.get("page_size"),
+            ),
+            f"{len(results)} résultat(s) trouvé(s).",
+        )
+
+    except Exception as e:
+        logger.error(f"Error in {operation} tool: {e}")
+        return err(operation, str(e), failure_message)

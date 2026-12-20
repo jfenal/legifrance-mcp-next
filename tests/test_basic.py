@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-import legifrance_mcp.src.settings as settings_mod
+from legifrance_mcp.src.mcp import LegifranceMCPServer
 
 
 class TestSettings:
@@ -87,16 +87,6 @@ class TestSettings:
 class TestServer:
     """Test server functionality."""
 
-    @pytest.fixture(autouse=True)
-    def patch_snowflake_account(self, monkeypatch):
-        monkeypatch.setenv("SNOWFLAKE_ACCOUNT", "dummy_account")
-
-        importlib.reload(settings_mod)
-        import legifrance_mcp.src.mcp as server_mod
-
-        importlib.reload(server_mod)
-        self.LegifranceMCPServer = server_mod.LegifranceMCPServer
-
     def test_server_initialization(self):
         """Test that server can be initialized."""
         with (
@@ -105,7 +95,7 @@ class TestServer:
             patch("legifrance_mcp.src.mcp.FastMCP"),
         ):
             mock_settings.PYTHON_LOG_LEVEL = "INFO"
-            server = self.LegifranceMCPServer()
+            server = LegifranceMCPServer()
             assert server is not None
             assert hasattr(server, "mcp")
             assert hasattr(server, "_register_mcp_tools")
@@ -118,7 +108,7 @@ class TestServer:
             patch("legifrance_mcp.src.mcp.FastMCP"),
         ):
             mock_settings.PYTHON_LOG_LEVEL = "INFO"
-            server = self.LegifranceMCPServer()
+            server = LegifranceMCPServer()
             assert hasattr(server, "_register_mcp_tools")
 
     def test_server_mcp_instance(self):
@@ -129,7 +119,7 @@ class TestServer:
             patch("legifrance_mcp.src.mcp.FastMCP"),
         ):
             mock_settings.PYTHON_LOG_LEVEL = "INFO"
-            server = self.LegifranceMCPServer()
+            server = LegifranceMCPServer()
             assert server.mcp is not None
             assert hasattr(server.mcp, "tool")
 

@@ -2,18 +2,13 @@
 
 import logging
 import sys
-
 from unittest.mock import Mock, patch
 
 import pytest
 
 from legifrance_mcp.utils.pylogger import (
-    AWS_LOGGERS,
-    ERROR_ONLY_LOGGERS,
     HTTP_CLIENT_LOGGERS,
     MCP_LOGGERS,
-    ML_AI_LOGGERS,
-    OBSERVABILITY_LOGGERS,
     THIRD_PARTY_LOGGERS,
     _clear_handlers,
     _configure_third_party_loggers,
@@ -21,7 +16,9 @@ from legifrance_mcp.utils.pylogger import (
     force_reconfigure_all_loggers,
     get_python_logger,
     get_uvicorn_log_config,
+    setup_logging,
 )
+from legifrance_mcp.utils.redaction import TOOL_NAMES, redact_event
 
 
 @pytest.fixture
@@ -53,7 +50,7 @@ def clean_root_logger():
 class TestPyloggerStreamSeparation:
     """stdout is the JSON-RPC channel under stdio transport -- application
     logging must never write there, only to stderr (and optionally a file).
-    See https://github.com/jfenal/legifrance-mcp/issues/16.
+    See https://github.com/jfenal/legifrance-mcp-next/issues/16.
     """
 
     def test_logs_go_to_stderr_not_stdout(self, clean_root_logger, capsys):
@@ -105,6 +102,158 @@ class TestPyloggerStreamSeparation:
             if isinstance(h, logging.FileHandler)
         ]
         assert file_handlers == []
+
+
+class TestLoggingSetup:
+    """setup_logging() is the single explicit configuration point (issue #33):
+    the entry point calls it from settings before anything logs, so
+    PYTHON_LOG_LEVEL/LOG_FILE_PATH always take effect and import-time
+    default configuration is superseded rather than latched in."""
+
+    def test_setup_logging_applies_level_to_console_handler(self, clean_root_logger):
+        setup_logging("DEBUG")
+        root = logging.getLogger()
+        console = [h for h in root.handlers if isinstance(h, logging.StreamHandler)]
+        assert console, "setup_logging must attach a stderr console handler"
+        assert console[0].level == logging.DEBUG
+
+    def test_setup_logging_level_is_case_insensitive(self, clean_root_logger):
+        setup_logging("debug")
+        root = logging.getLogger()
+        console = [h for h in root.handlers if isinstance(h, logging.StreamHandler)]
+        assert console[0].level == logging.DEBUG
+
+    def test_setup_logging_returns_usable_logger(self, clean_root_logger):
+        logger = setup_logging("INFO")
+        assert hasattr(logger, "info")
+        logger.info("setup_logging smoke test")  # must not raise
+
+    def test_setup_logging_creates_missing_log_file_parents(
+        self, clean_root_logger, tmp_path
+    ):
+        """A LOG_FILE_PATH in a nonexistent dir starts cleanly (#33)."""
+        log_file = tmp_path / "deep" / "nested" / "server.log"
+        setup_logging("INFO", log_file=log_file)
+
+        assert log_file.parent.is_dir()
+        logging.getLogger("legifrance_mcp.test_mkdir").info("after setup")
+        assert log_file.is_file()
+
+    def test_setup_logging_friendly_error_when_parents_unusable(
+        self, clean_root_logger, tmp_path
+    ):
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory")
+        with pytest.raises(ValueError, match="LOG_FILE_PATH"):
+            setup_logging("INFO", log_file=blocker / "server.log")
+
+    def test_get_python_logger_falls_back_to_setup_when_unconfigured(
+        self, clean_root_logger
+    ):
+        """get_python_logger() auto-configures with its arguments the first
+        time -- the library-import fallback (the entry point calls
+        setup_logging() instead, which always wins)."""
+        get_python_logger("ERROR")
+        root = logging.getLogger()
+        console = [h for h in root.handlers if isinstance(h, logging.StreamHandler)]
+        assert console[0].level == logging.ERROR
+
+    def test_uvicorn_log_config_creates_log_file_parents(self, tmp_path):
+        log_file = tmp_path / "deep" / "uvicorn.log"
+        get_uvicorn_log_config(log_file=log_file)
+        assert log_file.parent.is_dir()
+
+    def test_uvicorn_log_config_friendly_error_when_parents_unusable(self, tmp_path):
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory")
+        with pytest.raises(ValueError, match="LOG_FILE_PATH"):
+            get_uvicorn_log_config(log_file=blocker / "uvicorn.log")
+
+    def test_uvicorn_access_logger_uses_access_handler(self, tmp_path):
+        """The access handler is no longer dead config (#33)."""
+        config = get_uvicorn_log_config()
+        assert config["loggers"]["uvicorn.access"]["handlers"] == ["access"]
+
+        config = get_uvicorn_log_config(log_file=tmp_path / "u.log")
+        assert config["loggers"]["uvicorn.access"]["handlers"] == ["access", "file"]
+
+    def test_uvicorn_base_loggers_use_default_handler(self):
+        config = get_uvicorn_log_config()
+        assert config["loggers"]["uvicorn.error"]["handlers"] == ["default"]
+        assert config["loggers"][""]["handlers"] == ["default"]
+
+
+class TestRedactEventProcessor:
+    """redact_event is wired into the structlog processor chain (and the
+    uvicorn foreign_pre_chain), so API/OAuth log paths cannot emit
+    tokens/PII unredacted (issue #33)."""
+
+    def test_redacts_email_in_message_and_kwargs(self):
+        event = {
+            "event": "user alice@example.com failed",
+            "client": "bob@corp.example",
+        }
+        redact_event(None, "info", event)
+        assert "[redacted-email]" in event["event"]
+        assert "alice@example.com" not in event["event"]
+        assert event["client"] == "[redacted-email]"
+
+    def test_redacts_long_tokens_but_preserves_tool_names(self):
+        event = {
+            "event": "Error in rechercher_jurisprudence_judiciaire tool",
+            "secret": "ghp_" + "a" * 30,
+        }
+        redact_event(None, "error", event)
+        assert "[redacted-id]" in event["secret"]
+        # Tool names are public API surface, indistinguishable from random
+        # IDs by shape alone -- they must survive (#33).
+        assert event["event"] == "Error in rechercher_jurisprudence_judiciaire tool"
+
+    def test_tool_names_cover_registered_tools(self):
+        expected = {
+            "rechercher_code",
+            "get_article",
+            "rechercher_dans_texte_legal",
+            "rechercher_jurisprudence_judiciaire",
+            "rechercher_jurisprudence_administrative",
+            "rechercher_jurisprudence_judilibre",
+            "get_text_history",
+            "legifrance_feedback",
+        }
+        assert TOOL_NAMES == expected
+
+    def test_redacts_paths(self):
+        event = {"event": "cannot read /home/alice/secrets/creds.txt"}
+        redact_event(None, "error", event)
+        assert "[redacted-path]" in event["event"]
+
+    def test_non_string_values_untouched(self):
+        event = {
+            "event": "ok",
+            "status": 401,
+            "active": True,
+            "data": None,
+            "counts": [1, 2],
+        }
+        redact_event(None, "info", event)
+        assert event["status"] == 401
+        assert event["active"] is True
+        assert event["data"] is None
+        assert event["counts"] == [1, 2]
+
+    def test_wired_into_structlog_processors(self):
+        with (
+            patch("legifrance_mcp.utils.pylogger.structlog") as mock_structlog,
+            patch("legifrance_mcp.utils.pylogger._LOGGING_CONFIGURED", False),
+        ):
+            get_python_logger()
+        processors = mock_structlog.configure.call_args[1]["processors"]
+        assert redact_event in processors
+
+    def test_wired_into_uvicorn_foreign_pre_chain(self):
+        config = get_uvicorn_log_config()
+        chain = config["formatters"]["default"]["foreign_pre_chain"]
+        assert redact_event in chain
 
 
 class TestPylogger:
@@ -496,55 +645,23 @@ class TestPylogger:
 
         assert "file" not in config["handlers"]
 
-    def test_get_uvicorn_log_config_error_only_loggers(self):
-        """Test that ERROR_ONLY_LOGGERS are configured with ERROR level."""
-        # Act
-        config = get_uvicorn_log_config("INFO")
-
-        # Assert
-        loggers_config = config["loggers"]
-
-        # Check that ERROR_ONLY_LOGGERS have ERROR level
-        for logger_name in ERROR_ONLY_LOGGERS:
-            if logger_name in loggers_config:
-                assert loggers_config[logger_name]["level"] == "ERROR"
-
     # Tests for logger constants and sets
     def test_logger_constants_are_sets(self):
         """Test that all logger constants are sets."""
         assert isinstance(HTTP_CLIENT_LOGGERS, set)
-        assert isinstance(AWS_LOGGERS, set)
         assert isinstance(MCP_LOGGERS, set)
-        assert isinstance(ML_AI_LOGGERS, set)
-        assert isinstance(OBSERVABILITY_LOGGERS, set)
         assert isinstance(THIRD_PARTY_LOGGERS, set)
-        assert isinstance(ERROR_ONLY_LOGGERS, set)
 
     def test_logger_constants_not_empty(self):
         """Test that all logger constants contain entries."""
         assert len(HTTP_CLIENT_LOGGERS) > 0
-        assert len(AWS_LOGGERS) > 0
         assert len(MCP_LOGGERS) > 0
-        assert len(ML_AI_LOGGERS) > 0
-        assert len(OBSERVABILITY_LOGGERS) > 0
         assert len(THIRD_PARTY_LOGGERS) > 0
-        assert len(ERROR_ONLY_LOGGERS) > 0
 
     def test_third_party_loggers_aggregation(self):
         """Test that THIRD_PARTY_LOGGERS is the union of all logger sets."""
-        expected = (
-            HTTP_CLIENT_LOGGERS
-            | AWS_LOGGERS
-            | MCP_LOGGERS
-            | ML_AI_LOGGERS
-            | OBSERVABILITY_LOGGERS
-        )
+        expected = HTTP_CLIENT_LOGGERS | MCP_LOGGERS
         assert THIRD_PARTY_LOGGERS == expected
-
-    def test_error_only_loggers_subset(self):
-        """Test that ERROR_ONLY_LOGGERS is composed of specific logger sets."""
-        expected = ML_AI_LOGGERS | OBSERVABILITY_LOGGERS
-        assert ERROR_ONLY_LOGGERS == expected
 
     def test_logger_constants_contain_expected_entries(self):
         """Test that logger constants contain expected specific entries."""
@@ -553,19 +670,8 @@ class TestPylogger:
         assert "requests" in HTTP_CLIENT_LOGGERS
         assert "httpx" in HTTP_CLIENT_LOGGERS
 
-        # AWS
-        assert "botocore" in AWS_LOGGERS
-        assert "boto3" in AWS_LOGGERS
-
         # MCP
         assert "fastmcp" in MCP_LOGGERS
-
-        # ML/AI
-        assert "sentence_transformers" in ML_AI_LOGGERS
-        assert "transformers" in ML_AI_LOGGERS
-
-        # Observability
-        assert "langfuse" in OBSERVABILITY_LOGGERS
 
     # Tests for internal helper functions
     def test_clear_handlers(self):
@@ -588,7 +694,7 @@ class TestPylogger:
     @patch("legifrance_mcp.utils.pylogger.logging")
     @patch("legifrance_mcp.utils.pylogger._clear_handlers")
     def test_setup_logger_regular_logger(self, mock_clear_handlers, mock_logging):
-        """Test _setup_logger for regular loggers (not in ERROR_ONLY_LOGGERS)."""
+        """Test _setup_logger applies the configured level and propagates."""
         # Arrange
         logger_name = "test_logger"
         log_level = "INFO"
@@ -602,27 +708,6 @@ class TestPylogger:
         mock_logging.getLogger.assert_called_once_with(logger_name)
         mock_clear_handlers.assert_called_once_with(mock_logger)
         mock_logger.setLevel.assert_called_once_with(log_level)
-        assert mock_logger.propagate is True
-
-    @patch("legifrance_mcp.utils.pylogger.logging")
-    @patch("legifrance_mcp.utils.pylogger._clear_handlers")
-    def test_setup_logger_error_only_logger(self, mock_clear_handlers, mock_logging):
-        """Test _setup_logger for loggers in ERROR_ONLY_LOGGERS."""
-        # Arrange
-        # Pick a logger from ERROR_ONLY_LOGGERS
-        logger_name = list(ERROR_ONLY_LOGGERS)[0]
-        log_level = "INFO"
-        mock_logger = Mock()
-        mock_logging.getLogger.return_value = mock_logger
-        mock_logging.ERROR = 40  # Mock the logging level constant
-
-        # Act
-        _setup_logger(logger_name, log_level)
-
-        # Assert
-        mock_logging.getLogger.assert_called_once_with(logger_name)
-        mock_clear_handlers.assert_called_once_with(mock_logger)
-        mock_logger.setLevel.assert_called_once_with(mock_logging.ERROR)
         assert mock_logger.propagate is True
 
     @patch("legifrance_mcp.utils.pylogger._setup_logger")

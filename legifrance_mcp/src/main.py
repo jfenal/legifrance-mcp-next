@@ -5,10 +5,13 @@ from typing import Any, NoReturn
 
 import uvicorn
 
-from legifrance_mcp.src.api import app, server
 from legifrance_mcp.src.settings import settings
 from legifrance_mcp.src.settings import validate_config as validate_config_func
-from legifrance_mcp.utils.pylogger import get_python_logger, get_uvicorn_log_config
+from legifrance_mcp.utils.pylogger import (
+    get_python_logger,
+    get_uvicorn_log_config,
+    setup_logging,
+)
 
 # Initialize logger
 logger = get_python_logger()
@@ -45,10 +48,11 @@ def validate_config() -> None:
         raise ValueError(f"Configuration validation failed: {e}") from e
 
 
-def handle_startup_error(
-    error: BaseException, context: str = "server startup"
-) -> NoReturn:
+def handle_startup_error(error: Exception, context: str = "server startup") -> NoReturn:
     """Handle startup errors with proper logging and exit codes.
+
+    KeyboardInterrupt is handled by the callers (main()/run()) and never
+    reaches here, so this only sees Exceptions.
 
     Args:
         error: The exception that occurred
@@ -61,10 +65,6 @@ def handle_startup_error(
         # Configuration or validation errors
         logger.critical(f"Configuration error during {context}: {error}")
         sys.exit(1)
-    elif isinstance(error, KeyboardInterrupt):
-        # User interrupted the startup
-        logger.info("Server startup interrupted by user")
-        sys.exit(0)
     elif isinstance(error, PermissionError):
         # Permission issues (e.g., port binding)
         logger.critical(f"Permission error during {context}: {error}")
@@ -89,6 +89,12 @@ def main() -> None:
         SystemExit: If the server fails to start due to configuration or other errors.
     """
     try:
+        # Single logging setup point: configure from settings BEFORE anything
+        # else logs, so PYTHON_LOG_LEVEL/LOG_FILE_PATH always take effect.
+        # setup_logging() always reconfigures, so any import-time default
+        # configuration is superseded rather than latched in (issue #33).
+        setup_logging(settings.PYTHON_LOG_LEVEL, log_file=settings.LOG_FILE_PATH)
+
         validate_config()
 
         logger.info(
@@ -96,14 +102,20 @@ def main() -> None:
         )
 
         if settings.MCP_TRANSPORT_PROTOCOL == "stdio":
-            # Claude Desktop and other local MCP clients speak stdio to this
-            # process directly -- reuses the same FastMCP server instance
-            # api.py already constructs (building the FastAPI/OAuth app
-            # doesn't itself touch the network or Postgres; that only
-            # happens when uvicorn actually starts serving it, which the
-            # stdio path below never does).
-            server.mcp.run(transport="stdio")
+            # Imported lazily: api.py builds the full FastAPI/OAuth app at
+            # import time, including its session middleware -- which
+            # hard-fails when ENVIRONMENT=production and SESSION_SECRET is
+            # unset. stdio-only deployments (Claude Desktop, Cursor, ...)
+            # never serve HTTP, so they must be able to start without any
+            # of that (issue #29).
+            from legifrance_mcp.src.mcp import LegifranceMCPServer
+
+            LegifranceMCPServer().mcp.run(transport="stdio")
             return
+
+        # Same lazy-import rationale as the stdio branch above: api.py is
+        # only needed to serve the HTTP transports.
+        from legifrance_mcp.src.api import app
 
         uvicorn_config: dict[str, Any] = {}
         if settings.MCP_SSL_KEYFILE and settings.MCP_SSL_CERTFILE:
@@ -136,18 +148,16 @@ def main() -> None:
 def run() -> None:
     """Run the server with comprehensive error handling.
 
-    Wraps the main function with additional error handling for graceful
-    shutdown and proper exit codes. Provides a safety net for any
-    unhandled exceptions.
+    Wraps the main function with a final safety net for anything that
+    escapes it. main() already handles KeyboardInterrupt and routes startup
+    errors through handle_startup_error(), so KeyboardInterrupt never
+    propagates this far.
 
     Raises:
         SystemExit: If the server fails to start or encounters critical errors.
     """
     try:
         main()
-    except KeyboardInterrupt:
-        logger.info("Server stopped by user")
-        sys.exit(0)
     except Exception as e:
         # This should rarely be reached due to handle_startup_error
         logger.error("Server failed to start", error=str(e), exc_info=True)

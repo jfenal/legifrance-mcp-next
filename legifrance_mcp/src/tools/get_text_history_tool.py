@@ -11,7 +11,9 @@ from pylegifrance.models.loda.search import SearchRequest as LodaSearchRequest
 
 from legifrance_mcp.src.legifrance_client import (
     MAX_CHARS_SINGLE_DOCUMENT,
+    err,
     get_legifrance_client,
+    ok,
     truncate,
 )
 from legifrance_mcp.utils.pylogger import get_python_logger
@@ -19,6 +21,24 @@ from legifrance_mcp.utils.pylogger import get_python_logger
 logger = get_python_logger()
 
 _NO_IMPACT_SENTINEL = "Aucun impact disponible."
+
+
+class AmbiguousTextError(Exception):
+    """Raised when a text_id matches several Loda texts with no exact match.
+
+    Carries the candidate list so the caller can report it back and the
+    agent can retry with an exact id instead of silently getting the
+    history of a homonymous text.
+    """
+
+    def __init__(self, text_id: str, candidates: list[str]):
+        """Record the ambiguous id and the candidate ids offered to the caller."""
+        self.candidates = candidates
+        summary = "; ".join(candidates)
+        super().__init__(
+            f"Plusieurs textes correspondent à {text_id!r}: {summary}. "
+            "Relancer avec l'identifiant exact (id) du texte visé."
+        )
 
 
 def _resolve_loda_text(loda: Loda, text_id: str):
@@ -45,11 +65,26 @@ def _resolve_loda_text(loda: Loda, text_id: str):
     if not matches:
         return None
 
-    matched_id = matches[0].id
-    if matched_id is None:
-        return None
+    # Prefer an unambiguous resolution: an exact id match first, then a
+    # single match, then a title that contains the requested number.
+    # Anything else (multiple homonymous candidates) raises rather than
+    # silently returning the history of the wrong text.
+    exact_ids = [m.id for m in matches if m.id == text_id]
+    if exact_ids and exact_ids[0] is not None:
+        return loda.fetch(exact_ids[0])
 
-    return loda.fetch(matched_id)
+    if len(matches) == 1:
+        matched_id = matches[0].id
+        if matched_id is None:
+            return None
+        return loda.fetch(matched_id)
+
+    titled = [m for m in matches if m.titre and text_id in m.titre]
+    if len(titled) == 1 and titled[0].id is not None:
+        return loda.fetch(titled[0].id)
+
+    candidates = [f"{m.id or '?'} — {m.titre or 'titre inconnu'}" for m in matches]
+    raise AmbiguousTextError(text_id, candidates)
 
 
 async def get_text_history(text_id: str) -> Dict[str, Any]:
@@ -70,37 +105,42 @@ async def get_text_history(text_id: str) -> Dict[str, Any]:
     Returns:
         Dict[str, Any]: status, rapport formaté en Markdown, et message.
     """
-    loda = Loda(get_legifrance_client())
     try:
+        # Constructed inside the try so a missing-credentials ValueError
+        # follows the same dict-with-status convention as every other
+        # failure instead of escaping the tool.
+        loda = Loda(get_legifrance_client())
         texte = _resolve_loda_text(loda, text_id)
     except Exception as exc:
-        return {
-            "status": "error",
-            "operation": "get_text_history",
-            "error": str(exc),
-            "message": "Erreur lors de la consultation du texte.",
-        }
+        return err(
+            "get_text_history",
+            str(exc),
+            "Erreur lors de la consultation du texte.",
+        )
 
     if texte is None:
-        return {
-            "status": "success",
-            "operation": "get_text_history",
-            "result": "Aucun résultat.",
-            "message": "Aucun texte trouvé pour cet identifiant.",
-        }
+        return ok(
+            "get_text_history",
+            "Aucun résultat.",
+            "Aucun texte trouvé pour cet identifiant.",
+        )
 
     try:
         sections = []
 
+        versions_error: Exception | None = None
         try:
             versions = texte.versions()
-        except Exception:
+        except Exception as exc:
             # consult/loda/versions is a separate API call from the text
             # fetch itself and can fail independently (observed live: a 403
             # even when the text fetches fine) -- the rest of the report
             # still stands on its own, so this degrades instead of failing
-            # the tool.
+            # the tool. The degradation is stated in the report so the
+            # agent can tell "one version" from "endpoint failed".
             versions = []
+            versions_error = exc
+            logger.warning(f"get_text_history: versions() failed for {text_id}: {exc}")
         if versions:
             lines = ["## Versions"]
             for version in versions:
@@ -116,24 +156,24 @@ async def get_text_history(text_id: str) -> Dict[str, Any]:
                 )
                 lines.append(f"- {start} → {end} ({version.etat or '?'})")
             sections.append("\n".join(lines))
+        elif versions_error is not None:
+            sections.append("## Versions\n\n_(historique des versions indisponible)_")
 
         report = texte.format_modifications_report()
         if report.strip() == _NO_IMPACT_SENTINEL:
             report = texte.to_markdown()
         sections.append(report)
 
-        return {
-            "status": "success",
-            "operation": "get_text_history",
-            "result": truncate("\n\n---\n\n".join(sections), MAX_CHARS_SINGLE_DOCUMENT),
-            "message": "Historique récupéré avec succès.",
-        }
+        return ok(
+            "get_text_history",
+            truncate("\n\n---\n\n".join(sections), MAX_CHARS_SINGLE_DOCUMENT),
+            "Historique récupéré avec succès.",
+        )
 
     except Exception as e:
         logger.error(f"Error in get_text_history tool: {e}")
-        return {
-            "status": "error",
-            "operation": "get_text_history",
-            "error": str(e),
-            "message": "Échec de la récupération de l'historique.",
-        }
+        return err(
+            "get_text_history",
+            str(e),
+            "Échec de la récupération de l'historique.",
+        )

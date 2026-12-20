@@ -3,6 +3,7 @@
 from unittest.mock import Mock, patch
 
 import pytest
+from pydantic import SecretStr
 
 from legifrance_mcp.src.mcp import LegifranceMCPServer
 from legifrance_mcp.src.tools.get_text_history_tool import get_text_history
@@ -104,10 +105,23 @@ class TestLegifranceMCPServer:
         server._register_mcp_tools()
 
         # Assert
-        # Verify that tool() was called multiple times (once for each tool)
-        # __init__ already called _register_mcp_tools() once; this test calls
-        # it again explicitly, so the 7 tools are registered twice over.
-        assert mock_mcp.tool.call_count >= 7
+        # Tools register as `self.mcp.tool()(fn)`: the decorator mock is
+        # called once per tool (twice here -- __init__ already registered
+        # them). Pin the exact registered-name set, not a loose count: the
+        # README documents 8 tools, and a count check silently passes when
+        # one tool is dropped and another duplicated.
+        decorator = mock_mcp.tool.return_value
+        registered_names = {call.args[0].__name__ for call in decorator.call_args_list}
+        assert registered_names == {
+            "rechercher_code",
+            "get_article",
+            "rechercher_dans_texte_legal",
+            "rechercher_jurisprudence_judiciaire",
+            "rechercher_jurisprudence_administrative",
+            "rechercher_jurisprudence_judilibre",
+            "get_text_history",
+            "legifrance_feedback",
+        }
 
     def test_server_attributes(self):
         """Test that server has required attributes for tools-first architecture."""
@@ -127,12 +141,14 @@ class TestLegifranceMCPServer:
     @patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers")
     @patch("legifrance_mcp.src.mcp.settings")
     @patch("legifrance_mcp.src.mcp.FastMCP")
-    def test_legifrance_tools_are_rate_limited_to_piste_quota(
+    def test_tools_registered_unwrapped_rate_limiting_lives_at_client_boundary(
         self, mock_fastmcp, mock_settings, mock_force_reconfigure
     ):
-        """Each tool backed by the Légifrance API must be registered through
-        legifrance_rate_limit (PISTE's published 2 req/s quota), not the
-        bare function."""
+        """Tools are registered as bare functions: PISTE quota enforcement
+        moved to the HTTP-client boundary (legifrance_client.py wraps
+        call_api/get with the shared limiter) so every Légifrance-backed
+        tool shares one 2 req/s window and multi-request tool calls are
+        counted per API request."""
         mock_mcp = Mock()
         mock_fastmcp.return_value = mock_mcp
         mock_settings.PYTHON_LOG_LEVEL = "INFO"
@@ -146,37 +162,55 @@ class TestLegifranceMCPServer:
             rechercher_jurisprudence_judiciaire,
             rechercher_jurisprudence_administrative,
             get_text_history,
+            rechercher_jurisprudence_judilibre,
         ]:
-            assert original not in registered_fns, (
-                f"{original.__name__} is not rate-limited"
+            assert original in registered_fns, (
+                f"{original.__name__} should be registered unwrapped"
             )
-            wrapped = next(
-                fn
-                for fn in registered_fns
-                if getattr(fn, "__wrapped__", None) is original
+            # No functools.wraps wrapper may shadow the bare tool.
+            assert not any(
+                getattr(fn, "__wrapped__", None) is original for fn in registered_fns
             )
-            assert wrapped is not None
 
-    @patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers")
-    @patch("legifrance_mcp.src.mcp.settings")
-    @patch("legifrance_mcp.src.mcp.FastMCP")
-    def test_judilibre_tool_is_rate_limited_to_piste_quota(
-        self, mock_fastmcp, mock_settings, mock_force_reconfigure
-    ):
-        mock_mcp = Mock()
-        mock_fastmcp.return_value = mock_mcp
-        mock_settings.PYTHON_LOG_LEVEL = "INFO"
-
-        LegifranceMCPServer()
-
-        registered_fns = [c.args[0] for c in mock_mcp.tool.return_value.call_args_list]
-        assert rechercher_jurisprudence_judilibre not in registered_fns
-        wrapped = next(
-            fn
-            for fn in registered_fns
-            if getattr(fn, "__wrapped__", None) is rechercher_jurisprudence_judilibre
+    def test_legifrance_clients_are_wrapped_with_shared_limiters(self, monkeypatch):
+        """The shared per-family limiter must be attached to the cached
+        clients' HTTP methods at construction time."""
+        from legifrance_mcp.src import legifrance_client as lc
+        from legifrance_mcp.src.rate_limit import (
+            judilibre_limiter,
+            legifrance_limiter,
         )
-        assert wrapped is not None
+
+        monkeypatch.setattr(lc, "_legifrance_client", None)
+        monkeypatch.setattr(lc, "_judilibre_client", None)
+        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_ID", "id")
+        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_SECRET", SecretStr("secret"))
+        monkeypatch.setattr(lc.settings, "JUDILIBRE_API_KEY", "key-id")
+
+        acquired: list = []
+        monkeypatch.setattr(
+            legifrance_limiter, "acquire", lambda: acquired.append("legifrance")
+        )
+        monkeypatch.setattr(
+            judilibre_limiter, "acquire", lambda: acquired.append("judilibre")
+        )
+
+        with (
+            patch.object(lc, "LegifranceClient") as mock_legifrance_cls,
+            patch.object(lc, "JudilibreClient") as mock_judilibre_cls,
+        ):
+            mock_legifrance_cls.return_value.call_api = lambda route, data: route
+            mock_judilibre_cls.return_value.get = lambda route, params=None: route
+
+            legifrance = lc.get_legifrance_client()
+            judilibre = lc.get_judilibre_client()
+
+            # The instance attribute (wrapper) shadows the raw method and
+            # draws from the shared window when invoked.
+            legifrance.call_api("search", {})
+            judilibre.get("search")
+
+        assert acquired == ["legifrance", "judilibre"]
 
     def test_tools_first_architecture_compliance(self):
         """Test that server adheres to tools-first architecture by not having resource/prompt methods."""

@@ -103,7 +103,7 @@ class TestLegifranceReportDiscovery:
 
         assert "message" in result
         assert "go-ahead" in result["message"]
-        assert result["suggested_repo"] == "jfenal/legifrance-mcp"
+        assert result["suggested_repo"] == "jfenal/legifrance-mcp-next"
         assert (
             "page_size" in result["suggested_title"]
             or "param_shape_confusion" in result["suggested_title"]

@@ -1,6 +1,6 @@
 """Pytest configuration and common fixtures."""
 
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
@@ -111,25 +111,6 @@ def mock_structlog():
     mock_structlog.processors.UnicodeDecoder = Mock()
     mock_structlog.processors.JSONRenderer = Mock()
     return mock_structlog
-
-
-@pytest.fixture(autouse=True)
-def mock_imports():
-    """Mock external dependencies to avoid import errors during testing."""
-    with patch.dict(
-        "sys.modules",
-        {
-            "fastmcp": Mock(),
-            "structlog": Mock(),
-            "pydantic": Mock(),
-            "pydantic_settings": Mock(),
-            "fastapi": Mock(),
-            "uvicorn": Mock(),
-            "httpx": Mock(),
-            "requests": Mock(),
-        },
-    ):
-        yield
 
 
 @pytest.fixture

@@ -1,10 +1,16 @@
 """Tests for the API module."""
 
+import asyncio
+import importlib.metadata
+import threading
+import time
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
+from starlette.responses import Response
 
 from legifrance_mcp.src import api as api_module
 from legifrance_mcp.src.api import (
@@ -42,7 +48,8 @@ class TestAPI:
         assert data["status"] == "healthy"
         assert data["service"] == "legifrance-mcp"
         assert "transport_protocol" in data
-        assert data["version"] == "0.1.0"
+        # Version comes from package metadata (pyproject.toml), not a literal.
+        assert data["version"] == importlib.metadata.version("legifrance-mcp")
 
     def test_health_endpoint_response_structure(self):
         """Test that health endpoint returns expected structure."""
@@ -156,13 +163,14 @@ class TestAPI:
     def test_transport_protocol_configuration(self):
         """Test that mcp_app is selected based on MCP_TRANSPORT_PROTOCOL at import time.
 
-        Does NOT use importlib.reload(api_module): reloading while the
-        autouse mock_imports fixture has "fastapi" (and friends) swapped
-        out in sys.modules permanently rebinds api.py's FastAPI/Request/
-        Response names to Mocks for the rest of the test session -- the
-        patch.dict context only restores sys.modules, not names already
-        re-imported into the reloaded module. A previous version of this
-        test did exactly that and silently corrupted later tests.
+        Does NOT use importlib.reload(api_module): reload re-executes the
+        whole app-construction path against whatever is in sys.modules at
+        that moment, and names already re-imported into the reloaded
+        module are not restored by undoing the sys.modules swap. A
+        previous version of this test reloaded while an autouse fixture
+        had "fastapi" (and friends) mocked out, which permanently rebound
+        api.py's FastAPI/Request/Response names to Mocks for the rest of
+        the test session and silently corrupted later tests.
         """
         assert api_module.mcp_app is not None
 
@@ -234,6 +242,31 @@ class TestRegisterEndpointRoute:
             data = response.json()
             assert data["client_id"] == "client123"
             mock_result.model_dump.assert_called_once()
+
+
+class TestRevokeEndpointRoute:
+    """Test the /auth/revoke route coverage."""
+
+    def test_revoke_endpoint_delegates_to_controller(self):
+        """Test that the revoke route passes the request to handle_revoke."""
+        mock_oauth_service = AsyncMock()
+
+        with (
+            patch(
+                "legifrance_mcp.src.oauth.routes.get_oauth_service",
+                return_value=mock_oauth_service,
+            ),
+            patch(
+                "legifrance_mcp.src.oauth.controller.handle_revoke",
+                new_callable=AsyncMock,
+                return_value=Response(status_code=200),
+            ) as mock_handle_revoke,
+        ):
+            client = TestClient(app)
+            response = client.post("/auth/revoke", data={"token": "tok123"})
+            assert response.status_code == 200
+            mock_handle_revoke.assert_called_once()
+            assert mock_handle_revoke.call_args[0][1] is mock_oauth_service
 
 
 @asynccontextmanager
@@ -410,6 +443,53 @@ class TestAuthorizationMiddleware:
         assert result == "next_response"
         mock_call_next.assert_called_once_with(mock_request)
 
+    @pytest.mark.asyncio
+    async def test_dispatch_introspection_runs_off_event_loop(self):
+        """Token introspection is synchronous network I/O; it must run in a
+        worker thread so a slow IdP can't block the event loop (issue #28)."""
+        middleware = AuthorizationMiddleware(app=Mock())
+        mock_request = Mock()
+        mock_request.url.path = "/mcp"
+        mock_request.headers = {"authorization": "Bearer good-token"}
+        mock_call_next = AsyncMock(return_value="next_response")
+
+        events: list[str] = []
+        main_thread = threading.main_thread()
+
+        def slow_verify(auth_header):
+            # If introspection were called directly on the event loop thread,
+            # this assert fires (and the sleep below would freeze the loop).
+            assert threading.current_thread() is not main_thread
+            events.append("verify_start")
+            time.sleep(0.15)
+            events.append("verify_end")
+            return {"active": True}
+
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(0.02)
+                events.append("beat")
+
+        with (
+            patch("legifrance_mcp.src.api.settings") as mock_settings,
+            patch(
+                "legifrance_mcp.src.api.OAuth2Handler.verify_authorization_header",
+                side_effect=slow_verify,
+            ),
+        ):
+            mock_settings.ENABLE_AUTH = True
+            beat_task = asyncio.create_task(heartbeat())
+            result = await middleware.dispatch(mock_request, mock_call_next)
+            beat_task.cancel()
+
+        assert result == "next_response"
+        start = events.index("verify_start")
+        end = events.index("verify_end")
+        assert "beat" in events[start:end], (
+            "the event loop was blocked during introspection -- the "
+            "synchronous verify must run in a worker thread"
+        )
+
 
 class TestLocalDevelopmentAuthorizationMiddleware:
     """Test LocalDevelopmentAuthorizationMiddleware.dispatch directly."""
@@ -461,12 +541,14 @@ class TestLocalDevelopmentAuthorizationMiddleware:
 
     @pytest.mark.asyncio
     async def test_dispatch_passes_through_non_tools_call_mcp_requests(self):
-        """Test that POST /mcp requests not calling tools/call pass straight through."""
+        """POST /mcp requests not calling tools/call pass straight through,
+        with the request body still intact for the downstream app."""
         middleware = LocalDevelopmentAuthorizationMiddleware(app=Mock())
         mock_request = Mock()
         mock_request.url.path = "/mcp"
         mock_request.method = "POST"
         mock_request.body = AsyncMock(return_value=b'{"method": "tools/list"}')
+        mock_request.scope = {"type": "http", "headers": []}
         mock_call_next = AsyncMock(return_value="next_response")
 
         with patch("legifrance_mcp.src.api.settings") as mock_settings:
@@ -474,16 +556,21 @@ class TestLocalDevelopmentAuthorizationMiddleware:
             result = await middleware.dispatch(mock_request, mock_call_next)
 
         assert result == "next_response"
-        mock_call_next.assert_called_once_with(mock_request)
+        mock_call_next.assert_called_once()
+        forwarded = mock_call_next.call_args[0][0]
+        # The body was consumed to inspect the method; it must be replayed.
+        assert await forwarded.body() == b'{"method": "tools/list"}'
 
     @pytest.mark.asyncio
     async def test_dispatch_passes_through_when_body_parsing_fails(self):
-        """Test that a malformed body for POST /mcp falls back to call_next."""
+        """A malformed body for POST /mcp falls back to call_next, again with
+        the (cached) body replayed for the downstream app."""
         middleware = LocalDevelopmentAuthorizationMiddleware(app=Mock())
         mock_request = Mock()
         mock_request.url.path = "/mcp"
         mock_request.method = "POST"
         mock_request.body = AsyncMock(return_value=b"not json")
+        mock_request.scope = {"type": "http", "headers": []}
         mock_call_next = AsyncMock(return_value="next_response")
 
         with patch("legifrance_mcp.src.api.settings") as mock_settings:
@@ -491,7 +578,9 @@ class TestLocalDevelopmentAuthorizationMiddleware:
             result = await middleware.dispatch(mock_request, mock_call_next)
 
         assert result == "next_response"
-        mock_call_next.assert_called_once_with(mock_request)
+        mock_call_next.assert_called_once()
+        forwarded = mock_call_next.call_args[0][0]
+        assert await forwarded.body() == b"not json"
 
     @pytest.mark.asyncio
     async def test_dispatch_injects_stored_local_development_token(self):
@@ -571,6 +660,91 @@ class TestLocalDevelopmentAuthorizationMiddleware:
 
         assert response.status_code == 500
         mock_call_next.assert_not_called()
+
+
+class TestLocalDevelopmentBodyReplay:
+    """End-to-end checks that the local-dev middleware doesn't eat request
+    bodies (issue #28).
+
+    These run against a real ASGI stack with real Request objects: the bug
+    class here -- a drained receive stream handed to the downstream app --
+    is invisible when .body() is mocked, which is how it slipped through.
+    """
+
+    @staticmethod
+    def _recording_downstream(received: dict):
+        async def downstream(scope, receive, send):
+            request = Request(scope, receive)
+            received["body"] = await request.body()
+            received["auth"] = request.headers.get("authorization")
+            response = Response(content=b"ok", status_code=200)
+            await response(scope, receive, send)
+
+        return downstream
+
+    @pytest.mark.asyncio
+    async def test_tools_list_passthrough_delivers_body_downstream(self):
+        """A tools/list POST must reach the downstream MCP app with its body
+        intact and without requiring a token."""
+        received: dict = {}
+        asgi_app = LocalDevelopmentAuthorizationMiddleware(
+            app=self._recording_downstream(received)
+        )
+
+        with patch("legifrance_mcp.src.api.settings") as mock_settings:
+            mock_settings.USE_EXTERNAL_BROWSER_AUTH = True
+            client = TestClient(asgi_app)
+            resp = client.post(
+                "/mcp",
+                content=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+                headers={"content-type": "application/json"},
+            )
+
+        assert resp.status_code == 200
+        assert received["body"] == b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+        # tools/list must not be gated on auth -- no token was injected.
+        assert received["auth"] is None
+
+    @pytest.mark.asyncio
+    async def test_tools_call_with_stored_token_injects_auth_and_replays_body(self):
+        """A tools/call POST with a stored local-dev token forwards both the
+        injected Authorization header and the full body downstream."""
+        received: dict = {}
+        asgi_app = LocalDevelopmentAuthorizationMiddleware(
+            app=self._recording_downstream(received)
+        )
+
+        with (
+            patch("legifrance_mcp.src.api.settings") as mock_settings,
+            patch("legifrance_mcp.src.api._local_development_token", "dev-token"),
+        ):
+            mock_settings.USE_EXTERNAL_BROWSER_AUTH = True
+            client = TestClient(asgi_app)
+            resp = client.post(
+                "/mcp",
+                content=b'{"jsonrpc":"2.0","id":2,"method":"tools/call"}',
+                headers={"content-type": "application/json"},
+            )
+
+        assert resp.status_code == 200
+        assert received["auth"] == "Bearer dev-token"
+        assert received["body"] == b'{"jsonrpc":"2.0","id":2,"method":"tools/call"}'
+
+
+class TestServerVersion:
+    """/health reports the installed package version, not a hardcoded literal."""
+
+    def test_version_matches_installed_distribution(self):
+        assert api_module._get_server_version() == importlib.metadata.version(
+            "legifrance-mcp"
+        )
+
+    def test_version_falls_back_when_distribution_not_installed(self):
+        with patch(
+            "importlib.metadata.version",
+            side_effect=importlib.metadata.PackageNotFoundError("legifrance-mcp"),
+        ):
+            assert api_module._get_server_version() == "unknown"
 
 
 class TestGetHostExceptionHandling:

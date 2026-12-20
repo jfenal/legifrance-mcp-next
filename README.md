@@ -69,7 +69,7 @@ Pour un client local qui lance le serveur en sous-processus, configurez `MCP_TRA
 }
 ```
 
-`uv run` gère l'environnement virtuel ; les identifiants PISTE sont chargés depuis le `.env` du dépôt. Sous stdio, stdout est réservé au protocole JSON-RPC : les logs sont systématiquement écrits sur stderr (jamais sur stdout), avec en option un fichier de log complet via `LOG_FILE_PATH`.
+`uv run` gère l'environnement virtuel ; les identifiants PISTE sont chargés automatiquement depuis le `.env` à la racine du dépôt, quel que soit le répertoire de lancement du serveur. Sous stdio, stdout est réservé au protocole JSON-RPC : les logs sont systématiquement écrits sur stderr (jamais sur stdout), avec en option un fichier de log complet via `LOG_FILE_PATH`.
 
 ### Transport HTTP (déploiement hébergé)
 
@@ -78,7 +78,23 @@ MCP_TRANSPORT_PROTOCOL=http uv run legifrance-mcp
 curl http://localhost:5001/health
 ```
 
-Voir le [template-mcp-server](https://github.com/redhat-data-and-ai/template-mcp-server) pour la documentation complète du déploiement OpenShift, de l'authentification OAuth optionnelle (`ENABLE_AUTH`) et des autres variables de configuration héritées du template.
+#### Authentification (`ENABLE_AUTH`)
+
+Le code vaut `ENABLE_AUTH=True` par défaut. Le `.env` issu de `.env.example` le désactive explicitement (`ENABLE_AUTH=False`) : le serveur HTTP tourne alors sans authentification, ce qui convient pour tester localement.
+
+Pour activer l'authentification, il faut :
+
+- un fournisseur OIDC/OAuth 2.0 (Keycloak, Red Hat SSO, Auth0, Okta...) configuré via les variables `SSO_*` ;
+- PostgreSQL pour le stockage des tokens OAuth (`POSTGRES_*` — une instance locale est fournie par `compose.yaml` : `podman compose up -d postgres`) ;
+- `SESSION_SECRET` en mode production.
+
+Sans fournisseur SSO configuré, `/mcp` répond 401 ; sans PostgreSQL, le serveur échoue au démarrage. Le mode stdio n'est jamais concerné (ni authentification, ni base de données). Guide complet : [`docs/authentication.md`](docs/authentication.md).
+
+#### Hôte et ports
+
+`MCP_HOST` vaut `localhost` et `MCP_PORT` `5001` par défaut. Dans un conteneur, liez le serveur sur `MCP_HOST=0.0.0.0` pour qu'il soit accessible depuis l'extérieur — le déploiement OpenShift (`deployment/openshift/`) le fait déjà.
+
+Pour le déploiement (Podman, OpenShift), voir [`docs/deployment.md`](docs/deployment.md).
 
 ### Exemple
 
