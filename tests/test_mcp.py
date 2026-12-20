@@ -25,18 +25,13 @@ from legifrance_mcp.src.tools.rechercher_texte_legal_tool import (
 class TestLegifranceMCPServer:
     """Test the LegifranceMCPServer class."""
 
-    @patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers")
-    @patch("legifrance_mcp.src.mcp.settings")
     @patch("legifrance_mcp.src.mcp.FastMCP")
     @patch("legifrance_mcp.src.mcp.logger")
-    def test_init_success(
-        self, mock_logger, mock_fastmcp, mock_settings, mock_force_reconfigure
-    ):
+    def test_init_success(self, mock_logger, mock_fastmcp):
         """Test successful initialization of LegifranceMCPServer."""
         # Arrange
         mock_mcp = Mock()
         mock_fastmcp.return_value = mock_mcp
-        mock_settings.PYTHON_LOG_LEVEL = "INFO"
 
         # Act
         server = LegifranceMCPServer()
@@ -49,17 +44,12 @@ class TestLegifranceMCPServer:
         # In tools-first architecture, we only register tools
         mock_mcp.tool.assert_called()
 
-    @patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers")
-    @patch("legifrance_mcp.src.mcp.settings")
     @patch("legifrance_mcp.src.mcp.FastMCP")
     @patch("legifrance_mcp.src.mcp.logger")
-    def test_init_failure(
-        self, mock_logger, mock_fastmcp, mock_settings, mock_force_reconfigure
-    ):
+    def test_init_failure(self, mock_logger, mock_fastmcp):
         """Test initialization failure handling."""
         # Arrange
         mock_fastmcp.side_effect = Exception("Test error")
-        mock_settings.PYTHON_LOG_LEVEL = "INFO"
 
         # Act & Assert
         with pytest.raises(Exception, match="Test error"):
@@ -69,17 +59,12 @@ class TestLegifranceMCPServer:
             "Failed to initialize Legifrance MCP Server: Test error"
         )
 
-    @patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers")
-    @patch("legifrance_mcp.src.mcp.settings")
     @patch("legifrance_mcp.src.mcp.FastMCP")
-    def test_register_mcp_tools(
-        self, mock_fastmcp, mock_settings, mock_force_reconfigure
-    ):
+    def test_register_mcp_tools(self, mock_fastmcp):
         """Test MCP tools registration."""
         # Arrange
         mock_mcp = Mock()
         mock_fastmcp.return_value = mock_mcp
-        mock_settings.PYTHON_LOG_LEVEL = "INFO"
         server = LegifranceMCPServer()
 
         # Act
@@ -88,17 +73,12 @@ class TestLegifranceMCPServer:
         # Assert
         mock_mcp.tool.assert_called()
 
-    @patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers")
-    @patch("legifrance_mcp.src.mcp.settings")
     @patch("legifrance_mcp.src.mcp.FastMCP")
-    def test_register_mcp_tools_functionality(
-        self, mock_fastmcp, mock_settings, mock_force_reconfigure
-    ):
+    def test_register_mcp_tools_functionality(self, mock_fastmcp):
         """Test that MCP tools registration includes all expected tools."""
         # Arrange
         mock_mcp = Mock()
         mock_fastmcp.return_value = mock_mcp
-        mock_settings.PYTHON_LOG_LEVEL = "INFO"
         server = LegifranceMCPServer()
 
         # Act
@@ -127,22 +107,17 @@ class TestLegifranceMCPServer:
         """Test that server has required attributes for tools-first architecture."""
         # Arrange & Act
         with (
-            patch("legifrance_mcp.src.mcp.settings") as mock_settings,
             patch("legifrance_mcp.src.mcp.FastMCP"),
-            patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers"),
         ):
-            mock_settings.PYTHON_LOG_LEVEL = "INFO"
             server = LegifranceMCPServer()
 
         # Assert
         assert hasattr(server, "mcp")
         assert hasattr(server, "_register_mcp_tools")
 
-    @patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers")
-    @patch("legifrance_mcp.src.mcp.settings")
     @patch("legifrance_mcp.src.mcp.FastMCP")
     def test_tools_registered_unwrapped_rate_limiting_lives_at_client_boundary(
-        self, mock_fastmcp, mock_settings, mock_force_reconfigure
+        self, mock_fastmcp
     ):
         """Tools are registered as bare functions: PISTE quota enforcement
         moved to the HTTP-client boundary (legifrance_client.py wraps
@@ -151,7 +126,6 @@ class TestLegifranceMCPServer:
         counted per API request."""
         mock_mcp = Mock()
         mock_fastmcp.return_value = mock_mcp
-        mock_settings.PYTHON_LOG_LEVEL = "INFO"
 
         LegifranceMCPServer()
 
@@ -185,7 +159,7 @@ class TestLegifranceMCPServer:
         monkeypatch.setattr(lc, "_judilibre_client", None)
         monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_ID", "id")
         monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_SECRET", SecretStr("secret"))
-        monkeypatch.setattr(lc.settings, "JUDILIBRE_API_KEY", "key-id")
+        monkeypatch.setattr(lc.settings, "JUDILIBRE_API_KEY", SecretStr("key-id"))
 
         acquired: list = []
         monkeypatch.setattr(
@@ -216,11 +190,8 @@ class TestLegifranceMCPServer:
         """Test that server adheres to tools-first architecture by not having resource/prompt methods."""
         # Arrange & Act
         with (
-            patch("legifrance_mcp.src.mcp.settings") as mock_settings,
             patch("legifrance_mcp.src.mcp.FastMCP"),
-            patch("legifrance_mcp.src.mcp.force_reconfigure_all_loggers"),
         ):
-            mock_settings.PYTHON_LOG_LEVEL = "INFO"
             server = LegifranceMCPServer()
 
         # Assert - These methods should NOT exist in tools-first architecture

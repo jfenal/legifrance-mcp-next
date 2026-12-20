@@ -45,8 +45,9 @@
 4. **Install the package and development dependencies:**
 
    ```bash
-   # Install in editable mode with dev dependencies (pytest, ruff, mypy, pre-commit, etc.)
-   uv pip install -e ".[dev]"
+   # Install from the lockfile with dev dependencies
+   # (pytest, ruff, basedpyright, pre-commit, bandit, pydocstyle)
+   uv sync --locked --extra dev
    ```
 5. **Configure environment variables:**
 
@@ -74,8 +75,8 @@ The server configuration is managed through environment variables:
 | Variable                      | Default                   | Description                                                               |
 | ----------------------------- | ------------------------- | ------------------------------------------------------------------------- |
 | `MCP_HOST`                  | `localhost`             | Server bind address                                                       |
-| `MCP_PORT`                  | `5001`                  | Server port (1024-65535)                                                  |
-| `MCP_TRANSPORT_PROTOCOL`    | `http`                  | Transport protocol (`http`, `sse`, `streamable-http`)               |
+| `MCP_PORT`                  | `5001`                  | Server port (1024-65535; the container runs as non-root, so privileged ports are not bindable) |
+| `MCP_TRANSPORT_PROTOCOL`    | `http`                  | Transport protocol (`http`, `sse`, `streamable-http`, `stdio`)               |
 | `MCP_HOST_ENDPOINT`         | `http://localhost:5001` | Public-facing host URL (used in OAuth discovery responses)                |
 | `MCP_SSL_KEYFILE`           | `None`                  | SSL private key file path                                                 |
 | `MCP_SSL_CERTFILE`          | `None`                  | SSL certificate file path                                                 |
@@ -85,7 +86,10 @@ The server configuration is managed through environment variables:
 | `USE_EXTERNAL_BROWSER_AUTH` | `False`                 | Browser-based OAuth for local dev                                         |
 | `COMPATIBLE_WITH_CURSOR`    | `False`                 | Cursor IDE OAuth2 compatibility mode                                      |
 | `CORS_ENABLED`              | `False`                 | Enable CORS middleware                                                    |
-| `CORS_ORIGINS`              | `["*"]`                 | Allowed CORS origins                                                      |
+| `CORS_ORIGINS`              | `["*"]`                 | Allowed CORS origins -- comma-separated (`https://a,https://b`) or JSON (`["https://a"]`) |
+| `CORS_METHODS`              | `["*"]`                 | Allowed CORS methods (same formats as `CORS_ORIGINS`)                     |
+| `CORS_HEADERS`              | `["*"]`                 | Allowed CORS headers (same formats as `CORS_ORIGINS`)                     |
+| `CORS_CREDENTIALS`          | `False`                 | Allow credentialed CORS requests; rejected together with a `*` origin     |
 
 *\* `ENABLE_AUTH` defaults to `True` in code but `False` in `.env.example`. Always copy `.env.example` to `.env`.*
 
@@ -225,10 +229,10 @@ The project includes a comprehensive test suite covering unit tests, integration
    # Format code
    ruff format .
    ```
-2. **Type checking with MyPy:**
+2. **Type checking with basedpyright:**
 
    ```bash
-   mypy legifrance_mcp/
+   uv run --extra dev basedpyright
    ```
 3. **Docstring validation:**
 

@@ -18,12 +18,10 @@ deps: ## Check required CLI tools (uv, podman, oc)
 	@which oc > /dev/null && echo "oc: $(shell oc version --client)" || (echo "Error: oc not found. Please install oc." && exit 1)
 
 install: ## Install dependencies, pre-commit hooks, and activate venv
-	@echo "Creating virtual environment..."
-	@test -d .venv || uv venv
-	@echo "Installing package with dev dependencies..."
-	@. .venv/bin/activate && uv pip install -e ".[dev]"
+	@echo "Installing dependencies from uv.lock..."
+	@uv sync --locked --extra dev
 	@echo "Installing pre-commit hooks..."
-	@. .venv/bin/activate && pre-commit install
+	@.venv/bin/pre-commit install
 	@echo "Python dependencies installed successfully!"
 	@echo "Activating virtual environment..."
 	@echo '#!/bin/bash' > /tmp/activate_and_shell.sh
@@ -83,8 +81,7 @@ local: ## Start MCP server locally
 	@. .venv/bin/activate && python -m legifrance_mcp.src.main
 
 container: ## Build and run with podman compose
-	export PODMAN_COMPOSE_SILENT=true
-	podman compose --no-ansi up --build --force-recreate --remove-orphans  --timeout=60
+	@PODMAN_COMPOSE_SILENT=true podman compose --no-ansi up --build --force-recreate --remove-orphans --timeout=60
 
 deploy: ## Deploy to target (usage: make deploy openshift)
 	@if [ "$(filter openshift,$(MAKECMDGOALS))" = "openshift" ]; then \

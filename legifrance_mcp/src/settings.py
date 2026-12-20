@@ -1,13 +1,14 @@
 """Settings for the Legifrance MCP Server."""
 
+import json
 import logging
 from functools import cached_property
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
 from dotenv import load_dotenv
-from pydantic import Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode
 
 # Deliberately a plain stdlib logger: this module is imported by everything
 # (including the logger setup itself), so it must not configure logging at
@@ -64,6 +65,38 @@ def validate_sso_scopes(enable_auth: bool, sso_scopes: str) -> None:
         )
 
 
+def parse_cors_list(value: object) -> object:
+    """Normalize a CORS list env var into something a List[str] field accepts.
+
+    pydantic-settings decodes List[str] fields as JSON, so a comma-separated
+    value in .env (`CORS_ORIGINS=https://a.example,https://b.example`) raised
+    SettingsError at import and crashed the server with an opaque traceback.
+    Accept both formats: JSON when it parses, comma-separated otherwise.
+    """
+    if not isinstance(value, str):
+        return value
+    raw = value.strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    if isinstance(parsed, list):
+        return parsed
+    return [str(parsed)]
+
+
+def secret_is_set(secret: Optional[SecretStr]) -> bool:
+    """True when a SecretStr carries a non-empty value.
+
+    SecretStr objects are always truthy -- even `SecretStr("")` -- so a bare
+    `if not settings.X` only catches None and silently passes a credential
+    that is configured but empty.
+    """
+    return bool(secret) and bool(secret.get_secret_value())
+
+
 class Settings(BaseSettings):
     """Configuration settings for the Legifrance MCP Server.
 
@@ -79,6 +112,10 @@ class Settings(BaseSettings):
             "example": "localhost",
         },
     )
+    # ge=1024 is deliberate, not an oversight: the container runs as a
+    # non-root user (see Containerfile), so binding 80/443 would fail with
+    # EACCES at runtime. A hosted deployment fronted by a proxy binds the
+    # privileged port on the proxy and forwards here instead.
     MCP_PORT: int = Field(
         default=5001,
         ge=1024,
@@ -105,13 +142,12 @@ class Settings(BaseSettings):
             "example": "/path/to/cert.pem",
         },
     )
-    MCP_TRANSPORT_PROTOCOL: str = Field(
+    MCP_TRANSPORT_PROTOCOL: Literal["streamable-http", "sse", "http", "stdio"] = Field(
         default="http",
         json_schema_extra={
             "env": "MCP_TRANSPORT_PROTOCOL",
             "description": "Transport protocol for the MCP server",
             "example": "streamable-http",
-            "enum": ["streamable-http", "sse", "http", "stdio"],
         },
     )
     LEGIFRANCE_OAUTH_ID: Optional[str] = Field(
@@ -136,11 +172,12 @@ class Settings(BaseSettings):
             "example": "sandbox",
         },
     )
-    JUDILIBRE_API_KEY: Optional[str] = Field(
+    JUDILIBRE_API_KEY: Optional[SecretStr] = Field(
         default=None,
         json_schema_extra={
             "env": "JUDILIBRE_API_KEY",
             "description": "Judilibre KeyId header value, required by rechercher_jurisprudence_judilibre",
+            "sensitive": True,
         },
     )
     FEEDBACK_REPO: str = Field(
@@ -180,11 +217,16 @@ class Settings(BaseSettings):
             "example": True,
         },
     )
-    CORS_ORIGINS: List[str] = Field(
+    # NoDecode: keep these as plain strings on the way in so parse_cors_list
+    # can accept comma-separated .env values as well as JSON (#60).
+    CORS_ORIGINS: Annotated[List[str], NoDecode] = Field(
         default=["*"],
         json_schema_extra={
             "env": "CORS_ORIGINS",
-            "description": "Origins allowed to access the MCP server",
+            "description": (
+                "Origins allowed to access the MCP server. Comma-separated "
+                '(https://a.example,https://b.example) or JSON (["https://a.example"]).'
+            ),
             "example": ["*"],
         },
     )
@@ -200,19 +242,25 @@ class Settings(BaseSettings):
             "example": True,
         },
     )
-    CORS_METHODS: List[str] = Field(
+    CORS_METHODS: Annotated[List[str], NoDecode] = Field(
         default=["*"],
         json_schema_extra={
             "env": "CORS_METHODS",
-            "description": "Methods allowed for CORS requests",
+            "description": (
+                "Methods allowed for CORS requests. Comma-separated or JSON, "
+                "same as CORS_ORIGINS."
+            ),
             "example": ["*"],
         },
     )
-    CORS_HEADERS: List[str] = Field(
+    CORS_HEADERS: Annotated[List[str], NoDecode] = Field(
         default=["*"],
         json_schema_extra={
             "env": "CORS_HEADERS",
-            "description": "Headers allowed for CORS requests",
+            "description": (
+                "Headers allowed for CORS requests. Comma-separated or JSON, "
+                "same as CORS_ORIGINS."
+            ),
             "example": ["*"],
         },
     )
@@ -399,6 +447,12 @@ class Settings(BaseSettings):
         },
     )
 
+    @field_validator("CORS_ORIGINS", "CORS_METHODS", "CORS_HEADERS", mode="before")
+    @classmethod
+    def _parse_cors_lists(cls, value: object) -> object:
+        """Accept comma-separated or JSON values for the CORS list fields."""
+        return parse_cors_list(value)
+
     @model_validator(mode="after")
     def validate_oauth_scopes(self) -> "Settings":
         """Validate SSO_SCOPES when auth is enabled."""
@@ -424,7 +478,10 @@ def validate_config(settings: Settings) -> None:
     Raises:
         ValueError: If required configuration is missing or invalid.
     """
-    # Validate transport protocol
+    # Validate transport protocol. MCP_TRANSPORT_PROTOCOL is a Literal, so an
+    # invalid *env* value is already rejected at construction; this second
+    # check covers attributes assigned after construction (tests, callers
+    # building a Settings by hand).
     valid_transport_protocols = ["streamable-http", "sse", "http", "stdio"]
     if settings.MCP_TRANSPORT_PROTOCOL not in valid_transport_protocols:
         raise ValueError(
@@ -451,13 +508,15 @@ def validate_config(settings: Settings) -> None:
     # Warn (don't fail) when Légifrance/Judilibre credentials are missing:
     # the server starts fine, but the PISTE/Judilibre tools would fail
     # lazily at call time with a generic error.
-    if not settings.LEGIFRANCE_OAUTH_ID or not settings.LEGIFRANCE_OAUTH_SECRET:
+    if not settings.LEGIFRANCE_OAUTH_ID or not secret_is_set(
+        settings.LEGIFRANCE_OAUTH_SECRET
+    ):
         logger.warning(
             "LEGIFRANCE_OAUTH_ID / LEGIFRANCE_OAUTH_SECRET are not set: "
             "Légifrance/Judilibre tools will fail at call time. "
             "See README.md for how to obtain PISTE credentials."
         )
-    if not settings.JUDILIBRE_API_KEY:
+    if not secret_is_set(settings.JUDILIBRE_API_KEY):
         logger.warning(
             "JUDILIBRE_API_KEY is not set: "
             "rechercher_jurisprudence_judilibre will fail at call time."
