@@ -8,6 +8,7 @@ from typing import Any, Dict
 
 from pylegifrance.fonds.loda import Loda
 from pylegifrance.models.loda.search import SearchRequest as LodaSearchRequest
+from starlette.concurrency import run_in_threadpool
 
 from legifrance_mcp.src.legifrance_client import (
     MAX_CHARS_SINGLE_DOCUMENT,
@@ -76,7 +77,16 @@ def _resolve_loda_text(loda: Loda, text_id: str):
     if len(matches) == 1:
         matched_id = matches[0].id
         if matched_id is None:
-            return None
+            # The search did find the text, but exposed no id to fetch its
+            # full record with. Returning None here would report "Aucun
+            # résultat" for a text that exists (issue #55) -- surface it as
+            # a resolvable failure instead, so the caller can retry with a
+            # direct LEGITEXT/JORFTEXT identifier.
+            raise ValueError(
+                f"Identifiant (id) absent du résultat de recherche pour {text_id!r}: "
+                "impossible de récupérer le texte. Relancer avec un identifiant "
+                "LEGITEXT/JORFTEXT direct."
+            )
         return loda.fetch(matched_id)
 
     titled = [m for m in matches if m.titre and text_id in m.titre]
@@ -110,7 +120,9 @@ async def get_text_history(text_id: str) -> Dict[str, Any]:
         # follows the same dict-with-status convention as every other
         # failure instead of escaping the tool.
         loda = Loda(get_legifrance_client())
-        texte = _resolve_loda_text(loda, text_id)
+        # Blocking network I/O (fetch + search) off the event loop so a
+        # throttled call can't freeze the HTTP transport (issue #48).
+        texte = await run_in_threadpool(_resolve_loda_text, loda, text_id)
     except Exception as exc:
         return err(
             "get_text_history",
@@ -130,7 +142,7 @@ async def get_text_history(text_id: str) -> Dict[str, Any]:
 
         versions_error: Exception | None = None
         try:
-            versions = texte.versions()
+            versions = await run_in_threadpool(texte.versions)
         except Exception as exc:
             # consult/loda/versions is a separate API call from the text
             # fetch itself and can fail independently (observed live: a 403

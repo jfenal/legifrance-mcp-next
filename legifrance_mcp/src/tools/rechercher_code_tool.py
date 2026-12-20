@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 from pylegifrance.fonds.code import Code
 from pylegifrance.models.code.enum import NomCode, TypeChampCode
 from pylegifrance.models.constants import EtatJuridique
+from starlette.concurrency import run_in_threadpool
 
 from legifrance_mcp.src.legifrance_client import (
     CHAMP_TO_TYPE_CHAMP_CODE,
@@ -22,6 +23,7 @@ from legifrance_mcp.src.legifrance_client import (
     get_legifrance_client,
     ok,
     resolve_code_name,
+    resolve_enum_value,
 )
 from legifrance_mcp.utils.pylogger import get_python_logger
 
@@ -74,12 +76,17 @@ async def rechercher_code(
                 "Fournir des termes de recherche ou un numéro d'article.",
             )
 
-        if champ is not None and champ not in VALID_CODE_CHAMPS:
-            return err(
-                "rechercher_code",
-                f"champ invalide: {champ!r}",
-                f"Valeurs valides: {', '.join(VALID_CODE_CHAMPS)}",
-            )
+        # Folded matching (case/accent-insensitive), consistent with
+        # code_name/type_recherche handling elsewhere (issue #49).
+        resolved_champ = None
+        if champ is not None:
+            resolved_champ = resolve_enum_value(champ, VALID_CODE_CHAMPS)
+            if resolved_champ is None:
+                return err(
+                    "rechercher_code",
+                    f"champ invalide: {champ!r}",
+                    f"Valeurs valides: {', '.join(VALID_CODE_CHAMPS)}",
+                )
 
         resolved = resolve_code_name(code_name)
         if resolved is None:
@@ -98,10 +105,14 @@ async def rechercher_code(
         if uniquement_en_vigueur:
             builder = builder.with_legal_status([EtatJuridique.VIGUEUR])
 
-        if champ == "NUM_ARTICLE":
+        if resolved_champ == "NUM_ARTICLE":
             builder = builder.article_number(search.strip())
         else:
-            field = CHAMP_TO_TYPE_CHAMP_CODE[champ] if champ else TypeChampCode.ALL
+            field = (
+                CHAMP_TO_TYPE_CHAMP_CODE[resolved_champ]
+                if resolved_champ
+                else TypeChampCode.ALL
+            )
             builder = builder.text(
                 search.strip(), in_field=field, proximity=clamp_proximity(proximite)
             )
@@ -115,7 +126,9 @@ async def rechercher_code(
         if pagination:
             builder = builder.paginate(**pagination)
 
-        results = builder.execute()
+        # Blocking network I/O + rate-limit sleeps off the event loop so a
+        # throttled call can't freeze the HTTP transport (issue #48).
+        results = await run_in_threadpool(builder.execute)
 
         if not results:
             return ok(
@@ -126,7 +139,12 @@ async def rechercher_code(
 
         return ok(
             "rechercher_code",
-            format_results(results, format_article, page=effective_page or 1),
+            format_results(
+                results,
+                format_article,
+                page=effective_page or 1,
+                page_size=effective_page_size,
+            ),
             f"{len(results)} résultat(s) trouvé(s).",
         )
 
