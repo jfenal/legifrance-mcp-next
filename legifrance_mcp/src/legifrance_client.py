@@ -23,6 +23,7 @@ from pylegifrance.fonds.judilibre import (
 from pylegifrance.fonds.juri import JuriAPI
 from pylegifrance.models.code.enum import NomCode, TypeChampCode
 from pylegifrance.models.generated.model import TypeChamp, TypeRecherche
+from pylegifrance.models.juri.constants import SortOptions
 from pylegifrance.models.juri.search import SearchRequest as JuriSearchRequest
 
 from legifrance_mcp.src.rate_limit import (
@@ -318,6 +319,27 @@ VALID_LODA_CHAMPS = [member.value for member in TypeChamp]
 # Canonical TypeRecherche values shared by the JURI and Loda search models.
 VALID_TYPES_RECHERCHE = [member.value for member in TypeRecherche]
 
+# Valid sort values for JURI searches (pylegifrance SortOptions). Note the
+# RELEVANCE member's value is PERTINENCE, which is what the wire API and
+# the tool INPUT_DESCRIPTION advertise.
+VALID_SORT_OPTIONS = [member.value for member in SortOptions]
+
+
+def resolve_enum_value(raw: str, valid_values: list[str]) -> str | None:
+    """Case- and accent-insensitive match of a caller-provided enum-like value.
+
+    Shared by the champ/sort allowlists (issue #49: a case-sensitive
+    allowlist rejects valid-looking enum values while code_name and
+    type_recherche are folded elsewhere). Returns the canonical value on
+    match, None otherwise -- same contract as resolve_code_name, but
+    against a list of canonical strings rather than enum members.
+    """
+    normalized = _fold(raw)
+    for value in valid_values:
+        if _fold(value) == normalized:
+            return value
+    return None
+
 
 # Historical tool parameter names differ from pylegifrance's own
 # JuriSearchRequest field names. Shared by both JURI tools (JURI judicial
@@ -374,6 +396,28 @@ def search_juri(
             for old_key, new_key in effective_map.items()
             if arguments.get(old_key) is not None
         }
+        # Validate sort/champ against the allowlists instead of letting an
+        # invalid value surface as a raw pydantic error inside the err dict
+        # (issue #50 -- the pattern issue #25 rejected for type_recherche).
+        # Folded matching, like code_name/type_recherche elsewhere.
+        if "sort" in kwargs:
+            resolved_sort = resolve_enum_value(kwargs["sort"], VALID_SORT_OPTIONS)
+            if resolved_sort is None:
+                return err(
+                    operation,
+                    f"sort invalide: {kwargs['sort']!r}",
+                    f"Valeurs valides: {', '.join(VALID_SORT_OPTIONS)}",
+                )
+            kwargs["sort"] = resolved_sort
+        if "field" in kwargs:
+            resolved_champ = resolve_enum_value(kwargs["field"], VALID_LODA_CHAMPS)
+            if resolved_champ is None:
+                return err(
+                    operation,
+                    f"champ invalide: {kwargs['field']!r}",
+                    f"Valeurs valides: {', '.join(VALID_LODA_CHAMPS)}",
+                )
+            kwargs["field"] = resolved_champ
         if "search_type" in kwargs:
             kwargs["search_type"] = normalize_type_recherche(kwargs["search_type"])
         if "proximity" in kwargs:
@@ -381,11 +425,16 @@ def search_juri(
         if page is not None:
             kwargs["page_number"] = page
         # JuriSearchRequest.fetch_all is never read by JuriAPI.search();
-        # request the largest single page instead.
+        # request the largest single page instead. The upstream model
+        # default is 5, which silently truncates the first page and hides
+        # that more pages exist (issue #47) -- default to the largest page
+        # so a plain search sees a full first page.
         if arguments.get("largest_page"):
             kwargs["page_size"] = MAX_PAGE_SIZE
         elif "page_size" in kwargs:
             kwargs["page_size"] = clamp_page_size(kwargs["page_size"])
+        else:
+            kwargs["page_size"] = MAX_PAGE_SIZE
 
         query = JuriSearchRequest(fond=fond, **kwargs)
         results = JuriAPI(get_legifrance_client()).search(query)

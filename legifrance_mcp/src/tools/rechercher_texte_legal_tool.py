@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 
 from pylegifrance.fonds.loda import Loda
 from pylegifrance.models.loda.search import SearchRequest as LodaSearchRequest
+from starlette.concurrency import run_in_threadpool
 
 from legifrance_mcp.src.legifrance_client import (
     VALID_LODA_CHAMPS,
@@ -20,6 +21,7 @@ from legifrance_mcp.src.legifrance_client import (
     is_valid_type_recherche,
     normalize_type_recherche,
     ok,
+    resolve_enum_value,
     type_recherche_error,
 )
 from legifrance_mcp.utils.pylogger import get_python_logger
@@ -42,7 +44,7 @@ async def rechercher_dans_texte_legal(
     DISPLAY_NAME=Recherche dans les textes légaux
     USECASE=Trouver un article précis ou des mots-clés dans une loi, ordonnance, décret ou arrêté
     INSTRUCTIONS=1. Fournir text_id (numéro de texte, ex "78-17") et/ou search (mots-clés), 2. Affiner avec champ/type_recherche/proximite si besoin
-    INPUT_DESCRIPTION=text_id (numéro du texte, format AAAA-NUMERO), search (mots-clés ou numéro d'article, non vide), champ (zone de recherche; valeurs courantes "ALL"/"TITLE"/"NUM_ARTICLE"/"ARTICLE", la liste complète est renvoyée en cas de valeur invalide), type_recherche (UN_DES_MOTS/EXACTE/TOUS_LES_MOTS_DANS_UN_CHAMP/AUCUN_DES_MOTS/AUCUNE_CORRESPONDANCE_A_CETTE_EXPRESSION), proximite (distance max en mots, 1-100), page_size (max 20), page (numéro de page, 1-based, défaut 1). Au moins un de search/text_id est requis.
+    INPUT_DESCRIPTION=text_id (numéro du texte, format AAAA-NUMERO), search (mots-clés ou numéro d'article, non vide), champ (zone de recherche, insensible à la casse et aux accents; valeurs courantes "ALL"/"TITLE"/"NUM_ARTICLE"/"ARTICLE", la liste complète est renvoyée en cas de valeur invalide), type_recherche (UN_DES_MOTS/EXACTE/TOUS_LES_MOTS_DANS_UN_CHAMP/AUCUN_DES_MOTS/AUCUNE_CORRESPONDANCE_A_CETTE_EXPRESSION), proximite (distance max en mots, 1-100), page_size (max 20), page (numéro de page, 1-based, défaut 1). Au moins un de search/text_id est requis.
     OUTPUT_DESCRIPTION=Dictionnaire avec status, résultats formatés en Markdown, et message
     EXAMPLES=rechercher_dans_texte_legal(text_id="78-17", search="7", champ="NUM_ARTICLE"), rechercher_dans_texte_legal(search="signature électronique validité conditions")
     PREREQUISITES=None
@@ -75,12 +77,17 @@ async def rechercher_dans_texte_legal(
                 "search ou text_id est requis.",
                 "Fournir au moins des mots-clés (search) ou un numéro de texte (text_id).",
             )
-        if champ is not None and champ not in VALID_LODA_CHAMPS:
-            return err(
-                "rechercher_dans_texte_legal",
-                f"champ invalide: {champ!r}",
-                f"Valeurs valides: {', '.join(VALID_LODA_CHAMPS)}",
-            )
+        # Folded matching (case/accent-insensitive), consistent with
+        # code_name and type_recherche handling elsewhere (issue #49).
+        resolved_champ = None
+        if champ is not None:
+            resolved_champ = resolve_enum_value(champ, VALID_LODA_CHAMPS)
+            if resolved_champ is None:
+                return err(
+                    "rechercher_dans_texte_legal",
+                    f"champ invalide: {champ!r}",
+                    f"Valeurs valides: {', '.join(VALID_LODA_CHAMPS)}",
+                )
         if type_recherche is not None and not is_valid_type_recherche(type_recherche):
             return err(
                 "rechercher_dans_texte_legal",
@@ -94,8 +101,8 @@ async def rechercher_dans_texte_legal(
             kwargs["search"] = search.strip()
         if text_id is not None:
             kwargs["text_id"] = text_id
-        if champ is not None:
-            kwargs["champ"] = champ
+        if resolved_champ is not None:
+            kwargs["champ"] = resolved_champ
         if type_recherche is not None:
             kwargs["type_recherche"] = normalize_type_recherche(type_recherche)
         if page_size is not None:
@@ -106,7 +113,9 @@ async def rechercher_dans_texte_legal(
             kwargs["page_number"] = effective_page
 
         query = LodaSearchRequest(**kwargs)
-        results = Loda(get_legifrance_client()).search(query)
+        # Blocking network I/O + rate-limit sleeps off the event loop so a
+        # throttled call can't freeze the HTTP transport (issue #48).
+        results = await run_in_threadpool(Loda(get_legifrance_client()).search, query)
 
         if not results:
             return ok(
