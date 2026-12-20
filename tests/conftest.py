@@ -27,8 +27,11 @@ def isolate_ambient_credentials(monkeypatch):
     monkeypatch.setattr(
         settings_module.settings, "LEGIFRANCE_OAUTH_ID", "", raising=False
     )
+    # LEGIFRANCE_OAUTH_SECRET and JUDILIBRE_API_KEY are Optional[SecretStr];
+    # neutralize them with None (not "") so the value still matches the field's
+    # type contract. Consumers treat both None and an empty secret as "missing".
     monkeypatch.setattr(
-        settings_module.settings, "LEGIFRANCE_OAUTH_SECRET", "", raising=False
+        settings_module.settings, "LEGIFRANCE_OAUTH_SECRET", None, raising=False
     )
     monkeypatch.setattr(
         settings_module.settings, "JUDILIBRE_API_KEY", None, raising=False
