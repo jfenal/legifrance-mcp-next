@@ -193,6 +193,7 @@ class TestOAuth2Handler:
         mock_introspect.assert_called_once_with("token123")
         assert result is not None
         assert result["active"] is True
+        assert result["token_type"] == "Bearer"
         assert result["sub"] == "user123"
 
     @patch("legifrance_mcp.src.oauth.handler.OAuth2Handler.introspect_token")
@@ -236,6 +237,7 @@ class TestOAuth2Handler:
 
         assert result is not None
         assert result["active"] is True
+        assert result["token_type"] == "Bearer"
 
     @patch("legifrance_mcp.src.oauth.handler.OAuth2Handler.introspect_token")
     def test_verify_access_token_expired_beyond_leeway(self, mock_introspect):
@@ -276,6 +278,7 @@ class TestOAuth2Handler:
 
         assert result is not None
         assert result["active"] is True
+        assert result["token_type"] == "access_token"
         assert result["sub"] == "user123"
 
     @patch("legifrance_mcp.src.oauth.handler.OAuth2Handler.verify_access_token")
@@ -288,6 +291,7 @@ class TestOAuth2Handler:
         mock_verify.assert_called_once_with("token123")
         assert result is not None
         assert result["active"] is True
+        assert result["sub"] == "user123"
 
     def test_verify_authorization_header_invalid_format(self):
         """Test verifying invalid authorization header format."""
@@ -354,3 +358,4 @@ class TestOAuth2HandlerIntegration:
         verification = OAuth2Handler.verify_access_token("token123")
         assert verification is not None
         assert verification["active"] is True
+        assert verification["token_type"] == "Bearer"
