@@ -62,7 +62,6 @@ Thumbs.db
 *.log
 
 # Project-specific
-uv.lock
 bandit-report.json
 safety-report.json
 .safety-project.ini
