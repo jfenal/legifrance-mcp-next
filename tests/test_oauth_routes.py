@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, patch
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 from fastapi.testclient import TestClient
-from starlette.routing import Route
 
 from legifrance_mcp.src.api import app
 from legifrance_mcp.src.oauth import routes as routes_module
@@ -196,9 +195,9 @@ class TestRegisterOauthRoutes:
             routes_module.register_oauth_routes(test_app, provider)
 
             assert routes_module.get_oauth_service is provider
-            route_paths = {
-                route.path for route in test_app.routes if isinstance(route, Route)
-            }
-            assert "/auth/token" in route_paths
+            # FastAPI >= 0.168 wraps included routers in an internal object
+            # instead of flattening their routes into app.routes, so resolve
+            # the endpoint path through the public URL resolver instead.
+            assert test_app.url_path_for("token_endpoint") == "/auth/token"
         finally:
             routes_module.get_oauth_service = previous_provider
