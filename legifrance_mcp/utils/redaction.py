@@ -12,7 +12,9 @@ from typing import Any, MutableMapping
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[A-Za-z]{2,}")
 _PATH_RE = re.compile(r"(?:[A-Za-z]:)?(?:[\\/][\w.\-]+){2,}")
-_LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_-]{20,}\b")
+# Alphabet mirrors generate_random_string(): secrets may contain . and ~,
+# which would otherwise let a secret split into surviving sub-threshold parts.
+_LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_.~-]{20,}\b")
 
 # Public tool names that appear in log messages and must survive
 # redaction even though they match the long-token shape (they are

@@ -165,16 +165,20 @@ class LocalDevelopmentAuthorizationMiddleware(BaseHTTPMiddleware):
             # Only enforce auth on tools/call — allow tools/list so agents can
             # discover tools without a token. Reading the body here consumes
             # the ASGI receive stream, so it must be replayed for whatever
-            # runs downstream (BaseHTTPMiddleware caches the body it saw --
-            # _CachedRequest -- but rebuild the request explicitly so the
-            # replay doesn't depend on that starlette implementation detail).
-            try:
-                body_bytes = await request.body()
-            except Exception:
-                return await call_next(request)
+            # runs downstream: the cached body is re-sent exactly once as a
+            # complete request (more_body False), and any further read gets
+            # an empty terminated message instead of a re-send (which could
+            # hang a re-reading client) or a fabricated disconnect.
+            body_bytes = await request.body()
+
+            replayed = False
 
             async def receive():
-                return {"type": "http.request", "body": body_bytes}
+                nonlocal replayed
+                if replayed:
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                replayed = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
 
             request = Request(request.scope, receive)
 
@@ -338,10 +342,11 @@ async def well_known_oauth_protected_resource():
         "bearer_methods_supported": ["header"],
         "revocation_endpoint": f"{host}/auth/revoke",
         "introspection_endpoint": f"{host}/auth/introspect",
+        # The introspection endpoint rejects unauthenticated requests, so
+        # "none" is deliberately not advertised here.
         "introspection_endpoint_auth_methods_supported": [
             "client_secret_basic",
             "client_secret_post",
-            "none",
         ],
     }
 
@@ -377,10 +382,11 @@ async def well_known_oauth_authorization_server():
             "none",
         ],
         "introspection_endpoint": f"{host}/auth/introspect",
+        # The introspection endpoint requires client authentication, so
+        # "none" is deliberately not advertised here.
         "introspection_endpoint_auth_methods_supported": [
             "client_secret_basic",
             "client_secret_post",
-            "none",
         ],
         "code_challenge_methods_supported": ["S256"],
     }
