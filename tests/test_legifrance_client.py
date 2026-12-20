@@ -192,3 +192,109 @@ class TestFormatResults:
         output = lc.format_results(results, lambda n: f"item-{n}")
         assert "3 résultat" in output
         assert "page" not in output
+
+
+class TestSearchTermVariants:
+    """Issue #86: deterministic alternative formulations suggested after an
+    empty search, deduplicated against the caller's own wording via _fold."""
+
+    def test_three_word_search_suggests_broadened_variants(self):
+        variants = lc.search_term_variants("coupure du moteur")
+        assert "du moteur" in variants
+        assert "coupure du" in variants
+
+    def test_two_word_search_suggests_the_reorder(self):
+        assert lc.search_term_variants("coupure moteur") == ["moteur coupure"]
+
+    def test_plural_is_reduced_to_lemma(self):
+        assert lc.search_term_variants("moteurs") == ["moteur"]
+
+    def test_lemma_reduction_targets_the_last_word_only(self):
+        # Review finding: mangling every token destroyed invariable words
+        # ("sans cause réelle et sérieuse" -> "san caus réell ..."). Only the
+        # last word is reduced; the rest of the query is kept verbatim.
+        variants = lc.search_term_variants("sans cause réelle et sérieuse")
+        assert "cause réelle et sérieuse" in variants
+        assert "sans cause réelle et" in variants
+        assert all("san " not in v for v in variants)
+
+    def test_last_word_plural_is_reduced_in_multi_word_queries(self):
+        variants = lc.search_term_variants("dommages et intérêts")
+        assert "dommages et intérêt" in variants
+
+    def test_invariant_word_plus_is_not_mangled(self):
+        # "plus" lemmatizes to itself, so the candidate restates the caller's
+        # wording and is dropped instead of suggested back as "plu".
+        assert lc.search_term_variants("dommages plus") == ["plus dommages"]
+
+    def test_invariant_word_depuis_is_not_mangled(self):
+        # Same for "depuis": the dictionary lemma is the word itself.
+        assert lc.search_term_variants("dommages depuis") == ["depuis dommages"]
+
+    def test_invariant_legal_words_lemmatize_to_themselves(self):
+        # Review finding: the old hand-rolled stoplist mangled legal
+        # invariables ("recours" -> "recour", "procès" -> "procè"). simplemma
+        # lemmatizes them to themselves, so single-word queries suggest
+        # nothing rather than a mangled variant.
+        for word in [
+            "recours",
+            "procès",
+            "tiers",
+            "permis",
+            "accès",
+            "fonds",
+            "cours",
+            "corps",
+            "temps",
+            "sans",
+            "dans",
+        ]:
+            assert lc.search_term_variants(word) == []
+
+    def test_invariant_word_survives_inside_multi_word_query(self):
+        # "recours" is kept verbatim; only "cassation" (already singular)
+        # would reduce, and that candidate restates the query -> dropped.
+        assert lc.search_term_variants("recours en cassation") == [
+            "en cassation",
+            "recours en",
+        ]
+
+    def test_fold_drops_candidates_that_restate_the_callers_wording(self):
+        # Singular-stripping "moteur" folds to itself, so the only candidate
+        # is the caller's own wording -- dropped, not suggested back.
+        assert lc.search_term_variants("moteur") == []
+
+    def test_limit_caps_the_suggestions(self):
+        variants = lc.search_term_variants("a b c d e", limit=2)
+        assert len(variants) == 2
+
+
+class TestEmptySearchGuidance:
+    """Issue #86: the actionable empty-result message shared by the search
+    tools; the response's result field stays "Aucun résultat." either way."""
+
+    def test_returns_base_message_when_nothing_to_add(self):
+        assert lc.empty_search_guidance("Aucun résultat.") == "Aucun résultat."
+
+    def test_composes_sections_in_order(self):
+        msg = lc.empty_search_guidance(
+            "Aucun article trouvé pour cette recherche.",
+            search="coupure moteur",
+            retry=["Élargir les termes."],
+            redirects=["lister_articles (parcourir le code)"],
+            note="NB : les arrêtés ne sont pas couverts.",
+        )
+        lines = msg.splitlines()
+        assert lines[0] == "Aucun article trouvé pour cette recherche."
+        assert "Pistes pour relancer :" in lines
+        assert "- Élargir les termes." in lines
+        assert "« moteur coupure »" in msg
+        assert "Outils voisins : lister_articles (parcourir le code)." in msg
+        assert msg.endswith("NB : les arrêtés ne sont pas couverts.")
+
+    def test_no_variants_without_a_search(self):
+        msg = lc.empty_search_guidance(
+            "Aucun texte trouvé pour cette recherche.", retry=["Élargir."]
+        )
+        assert "formulations" not in msg
+        assert "- Élargir." in msg

@@ -6,8 +6,9 @@ os.getenv() directly.
 """
 
 import unicodedata
-from typing import Any, Dict
+from typing import Any, Dict, Sequence
 
+import simplemma
 from pylegifrance import ApiConfig, LegifranceClient
 from pylegifrance.config import (
     PROD_API_URL,
@@ -171,6 +172,82 @@ def type_recherche_error(value: str) -> str:
     )
 
 
+def search_term_variants(search: str, limit: int = 3) -> list[str]:
+    """Alternative formulations to suggest after an empty search (issue #86).
+
+    Generates deterministic edits only -- word broadening (dropping the
+    first/last word), a two-word reorder, and lemma reduction of the last
+    word only -- never invents a plural. Reuses _fold so
+    suggestions never repeat the caller's own wording, or each other, under
+    a case/accent variant (the "near-miss" guard), and caps the list to keep
+    the guidance short.
+    """
+    tokens = search.split()
+    candidates: list[str] = []
+    if len(tokens) >= 3:
+        candidates.append(" ".join(tokens[1:]))
+        candidates.append(" ".join(tokens[:-1]))
+    elif len(tokens) == 2:
+        candidates.append(" ".join([tokens[1], tokens[0]]))
+    if tokens:
+        # The head noun of a French query is normally the last word; reducing
+        # it to its lemma broadens the search ("mesures" -> "mesure") without
+        # mangling invariables: simplemma lemmatizes "recours", "procès" and
+        # "tiers" to themselves, and the dedup guard below drops any candidate
+        # that restates the caller's wording.
+        lemma = simplemma.lemmatize(tokens[-1], lang="fr")
+        candidates.append(" ".join(tokens[:-1] + [lemma]))
+
+    seen = {_fold(search)}
+    variants: list[str] = []
+    for candidate in candidates:
+        key = _fold(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        variants.append(candidate)
+        if len(variants) == limit:
+            break
+    return variants
+
+
+def empty_search_guidance(
+    base_message: str,
+    *,
+    search: str | None = None,
+    retry: Sequence[str] = (),
+    redirects: Sequence[str] = (),
+    note: str | None = None,
+) -> str:
+    """Builds the actionable empty-result message shared by the search tools.
+
+    A bare "Aucun résultat." left callers with no signal on what to try next
+    (issue #86: a dozen keyword variants, all dead ends). Composes, in order:
+    the tool's own empty-result sentence, retry hints, fold-deduplicated
+    search-term variants, redirects to sibling tools, and an optional note.
+    Returns ``base_message`` unchanged when there is nothing actionable to
+    add -- the ``result`` field of the response is untouched either way.
+    """
+    variants = search_term_variants(search) if search else []
+    if not retry and not variants and not redirects and not note:
+        return base_message
+
+    lines = [base_message, "", "Pistes pour relancer :"]
+    for hint in retry:
+        lines.append(f"- {hint}")
+    if variants:
+        quoted = ", ".join(f"« {variant} »" for variant in variants)
+        lines.append(
+            f"- Essayer d'autres formulations (synonymes, ordre des mots) : {quoted}."
+        )
+    if redirects:
+        lines.append(f"- Outils voisins : {', '.join(redirects)}.")
+    if note:
+        lines.append("")
+        lines.append(note)
+    return "\n".join(lines)
+
+
 def ok(operation: str, result: str, message: str) -> Dict[str, Any]:
     """Builds the standard success result dict shared by every tool.
 
@@ -315,6 +392,11 @@ def clamp_page(value: int | None) -> int | None:
     return value
 
 
+# Pass-through mapping to the API's typeChamp values, verified against
+# pylegifrance's TypeChampCode semantics (issue #88): ALL = title AND
+# article content, TITLE = article titles/rubrics only (a term found in an
+# article body will NOT match under TITLE -- use ALL), TABLE = tables of
+# contents/indexes, ARTICLE = article textual content.
 CHAMP_TO_TYPE_CHAMP_CODE = {
     "ALL": TypeChampCode.ALL,
     "TITLE": TypeChampCode.TITLE,
@@ -453,10 +535,47 @@ def search_juri(
         results = JuriAPI(get_legifrance_client()).search(query)
 
         if not results:
+            # Issue #86: turn the empty-result dead end into actionable
+            # guidance -- retry hints for the filters actually in play,
+            # term variants, and a redirect to the sibling fond.
+            retry: list[str] = [
+                "Élargir les termes : moins de mots-clés ou termes plus généraux."
+            ]
+            # JuriSearchRequest defaults field to ALL with no broadening
+            # fallback, so an explicit champ="ALL" is already the widest
+            # option -- only suggest removing a genuinely narrower field.
+            if "field" in kwargs and kwargs["field"] != "ALL":
+                retry.append("Retirer le filtre champ pour élargir la recherche.")
+            search_type = kwargs.get("search_type")
+            if search_type is not None and search_type != "UN_DES_MOTS":
+                retry.append(
+                    'Relâcher type_recherche (ex. "UN_DES_MOTS", ou le retirer).'
+                )
+            if "proximity" in kwargs:
+                retry.append("Retirer ou augmenter proximite.")
+            if "publication_bulletin" in kwargs:
+                retry.append("Retirer le filtre publication_bulletin.")
+            if "juridiction_judiciaire" in kwargs:
+                retry.append("Retirer le filtre juridiction_judiciaire.")
+            sibling = (
+                "rechercher_jurisprudence_administrative (contentieux administratif)"
+                if fond == "JURI"
+                else "rechercher_jurisprudence_judiciaire (juridiction judiciaire)"
+            )
             return ok(
                 operation,
                 "Aucun résultat.",
-                "Aucune décision trouvée pour cette recherche.",
+                empty_search_guidance(
+                    "Aucune décision trouvée pour cette recherche.",
+                    search=str(search).strip(),
+                    retry=retry,
+                    redirects=[
+                        sibling,
+                        "rechercher_jurisprudence_judilibre (source complémentaire)",
+                        "rechercher_dans_texte_legal (si vous cherchez un texte "
+                        "de loi plutôt qu'une décision)",
+                    ],
+                ),
             )
 
         return ok(

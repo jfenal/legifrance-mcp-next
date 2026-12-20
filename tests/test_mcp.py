@@ -6,8 +6,14 @@ import pytest
 from pydantic import SecretStr
 
 from legifrance_mcp.src.mcp import LegifranceMCPServer
+from legifrance_mcp.src.tools.feedback_tool import legifrance_feedback
+from legifrance_mcp.src.tools.get_article_tool import get_article
 from legifrance_mcp.src.tools.get_text_history_tool import get_text_history
+from legifrance_mcp.src.tools.lister_articles_tool import lister_articles
 from legifrance_mcp.src.tools.rechercher_code_tool import rechercher_code
+from legifrance_mcp.src.tools.rechercher_dans_plusieurs_codes_tool import (
+    rechercher_dans_plusieurs_codes,
+)
 from legifrance_mcp.src.tools.rechercher_judilibre_tool import (
     rechercher_jurisprudence_judilibre,
 )
@@ -88,13 +94,15 @@ class TestLegifranceMCPServer:
         # Tools register as `self.mcp.tool()(fn)`: the decorator mock is
         # called once per tool (twice here -- __init__ already registered
         # them). Pin the exact registered-name set, not a loose count: the
-        # README documents 8 tools, and a count check silently passes when
+        # README documents 10 tools, and a count check silently passes when
         # one tool is dropped and another duplicated.
         decorator = mock_mcp.tool.return_value
         registered_names = {call.args[0].__name__ for call in decorator.call_args_list}
         assert registered_names == {
             "rechercher_code",
             "get_article",
+            "lister_articles",
+            "rechercher_dans_plusieurs_codes",
             "rechercher_dans_texte_legal",
             "rechercher_jurisprudence_judiciaire",
             "rechercher_jurisprudence_administrative",
@@ -132,11 +140,15 @@ class TestLegifranceMCPServer:
         registered_fns = [c.args[0] for c in mock_mcp.tool.return_value.call_args_list]
         for original in [
             rechercher_code,
+            get_article,
+            lister_articles,
+            rechercher_dans_plusieurs_codes,
             rechercher_dans_texte_legal,
             rechercher_jurisprudence_judiciaire,
             rechercher_jurisprudence_administrative,
             get_text_history,
             rechercher_jurisprudence_judilibre,
+            legifrance_feedback,
         ]:
             assert original in registered_fns, (
                 f"{original.__name__} should be registered unwrapped"

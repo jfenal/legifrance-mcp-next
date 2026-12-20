@@ -25,6 +25,8 @@ TOOL_NAMES: frozenset[str] = frozenset(
     {
         "rechercher_code",
         "get_article",
+        "lister_articles",
+        "rechercher_dans_plusieurs_codes",
         "rechercher_dans_texte_legal",
         "rechercher_jurisprudence_judiciaire",
         "rechercher_jurisprudence_administrative",

@@ -44,6 +44,7 @@ dependencies = [
     # PISTE auth, Judilibre support, several bug fixes) -- switch to a
     # released version of upstream pylegifrance once that PR lands.
     "pylegifrance @ git+https://github.com/jfenal/pylegifrance@direct-piste-integration",
+    "simplemma>=2.0.0",
 ]
 
 [project.optional-dependencies]
