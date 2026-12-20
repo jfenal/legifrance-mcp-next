@@ -1,6 +1,6 @@
 """Basic tests for the Legifrance MCP Server."""
 
-import importlib
+import importlib.metadata
 from unittest.mock import Mock, patch
 
 import pytest
@@ -221,36 +221,36 @@ class TestIntegration:
         for module_name in modules_to_test:
             try:
                 module = importlib.import_module(module_name)
-                assert module is not None
             except ImportError as e:
                 pytest.skip(f"Module {module_name} not available: {e}")
+            # Verify the *right* module was imported, not merely that something
+            # came back non-None.
+            assert module.__name__ == module_name
 
     def test_package_structure(self):
         """Test that the package structure is correct."""
-        # Test that the main package exists
         import legifrance_mcp
 
-        assert legifrance_mcp is not None
+        assert legifrance_mcp.__name__ == "legifrance_mcp"
 
-        # Test that src package exists
         import legifrance_mcp.src
 
-        assert legifrance_mcp.src is not None
+        assert legifrance_mcp.src.__name__ == "legifrance_mcp.src"
 
-        # Test that utils package exists
         import legifrance_mcp.utils
 
-        assert legifrance_mcp.utils is not None
+        assert legifrance_mcp.utils.__name__ == "legifrance_mcp.utils"
 
     def test_version_consistency(self):
-        """Test that version information is consistent."""
+        """The package __version__ must match the installed distribution
+        metadata -- a stale __init__ pin would otherwise go unnoticed."""
         try:
             from legifrance_mcp import __version__
-
-            assert __version__ is not None
-            assert isinstance(__version__, str)
         except ImportError:
             pytest.skip("Version not available")
+
+        assert isinstance(__version__, str)
+        assert __version__ == importlib.metadata.version("legifrance-mcp")
 
 
 class TestConfiguration:

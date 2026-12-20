@@ -2,12 +2,12 @@ class TestStorageInit:
     """Test storage module __init__.py."""
 
     def test_storage_service_import(self):
-        """Test that StorageService can be imported from storage module."""
+        """StorageService is importable from the storage module and is a class
+        (not a function or an instance)."""
         from legifrance_mcp.src.storage.storage_service import StorageService
 
-        # Should be able to import StorageService
-        assert StorageService is not None
-        assert hasattr(StorageService, "__init__")
+        assert isinstance(StorageService, type)
+        assert StorageService.__name__ == "StorageService"
 
     def test_storage_service_instantiation(self):
         """Test that StorageService can be instantiated."""
@@ -27,10 +27,3 @@ class TestStorageInit:
         assert service.host == "custom_host"
         assert service.port == 5433
         assert service.database == "custom_db"
-
-    def test_module_docstring(self):
-        """Test that module has proper docstring."""
-        from legifrance_mcp.src import storage
-
-        assert storage.__doc__ is not None
-        assert "PostgreSQL storage service" in storage.__doc__

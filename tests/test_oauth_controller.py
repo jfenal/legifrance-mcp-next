@@ -1,3 +1,4 @@
+import hmac
 import json
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -206,13 +207,23 @@ class TestOAuthControllerHandleCallback:
 
         oauth_service = AsyncMock(spec=OAuthService)
 
-        with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
+        with (
+            patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler,
+            patch(
+                "legifrance_mcp.src.oauth.controller.hmac.compare_digest",
+                wraps=hmac.compare_digest,
+            ) as mock_digest,
+        ):
             with pytest.raises(HTTPException) as exc_info:
                 await controller.handle_callback(mock_request, oauth_service)
 
             assert exc_info.value.status_code == 400
             assert _detail(exc_info.value)["error"] == "invalid_request"
             assert "State mismatch" in _detail(exc_info.value)["error_description"]
+            # The comparison must actually run against the stored IdP state and
+            # the presented state, so a broken compare_digest (one that always
+            # matches or always rejects) cannot slip through unnoticed.
+            mock_digest.assert_called_once_with("state_123", "attacker_state")
             # The forged code must never be exchanged.
             mock_handler.get_access_token_from_authorization_code_flow.assert_not_called()
 
@@ -236,9 +247,17 @@ class TestOAuthControllerHandleCallback:
 
         oauth_service = AsyncMock(spec=OAuthService)
 
-        with pytest.raises(HTTPException) as exc_info:
-            await controller.handle_callback(mock_request, oauth_service)
+        with patch(
+            "legifrance_mcp.src.oauth.controller.hmac.compare_digest",
+            wraps=hmac.compare_digest,
+        ) as mock_digest:
+            with pytest.raises(HTTPException) as exc_info:
+                await controller.handle_callback(mock_request, oauth_service)
         assert exc_info.value.status_code == 400
+        # The missing stored state short-circuits *before* any comparison. This
+        # is the falsy branch a compare_digest mutation cannot reach, so assert
+        # the comparison is skipped rather than silently passing.
+        mock_digest.assert_not_called()
 
     @patch("legifrance_mcp.src.oauth.controller.settings")
     @pytest.mark.asyncio
@@ -1422,6 +1441,34 @@ class TestOAuthControllerHandleRevoke:
         assert result.status_code == 200
 
     @pytest.mark.asyncio
+    async def test_handle_revoke_multipart_non_str_client_id_treated_as_anonymous(self):
+        """A multipart form field that carries an uploaded file (non-str) for
+        client_id is never a valid credential: it is treated as absent, so no
+        client validation runs and revocation proceeds (RFC 7009 permits
+        unauthenticated revocation)."""
+        mock_request = AsyncMock()
+        mock_request.headers = {"content-type": "multipart/form-data"}
+        mock_request.form = AsyncMock(
+            return_value={
+                "token": "refresh123",
+                "client_id": Mock(),
+                "client_secret": "secret123",
+            }
+        )
+        mock_request.json = AsyncMock()
+        mock_request.query_params = {}
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.revoke_token = AsyncMock(return_value=True)
+
+        result = await controller.handle_revoke(mock_request, oauth_service)
+
+        # A non-str client_id is not a credential: client validation is skipped.
+        oauth_service.validate_client.assert_not_called()
+        oauth_service.revoke_token.assert_called_once_with("refresh123", None)
+        assert result.status_code == 200
+
+    @pytest.mark.asyncio
     async def test_handle_revoke_unexpected_error_returns_server_error(self):
         """Test storage failure surfaces as 500 server_error."""
         mock_request = AsyncMock()
@@ -2034,6 +2081,50 @@ class TestRefreshTokenGrantEdgeCases:
             "Refresh failed; re-authentication required"
             in _detail(exc_info.value)["error_description"]
         )
+
+    @pytest.mark.asyncio
+    async def test_idp_refresh_200_without_access_token_raises_invalid_grant(self):
+        """A 200 from the IdP that omits access_token must not hand out a
+        placeholder credential: the grant fails with invalid_grant and no token
+        row is written or rotated."""
+        from legifrance_mcp.src.oauth.models import RefreshTokenRequest
+
+        token_request = RefreshTokenRequest(
+            grant_type="refresh_token",
+            refresh_token="valid_refresh_token",
+            client_id="test_client",
+            client_secret="test_secret",
+            scope=None,
+        )
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.validate_refresh_token.return_value = {
+            "client_id": "test_client",
+            "scope": "read",
+            "idp_refresh_token": "idp_refresh_token",
+        }
+        oauth_service.validate_client.return_value = {"id": "test_client"}
+
+        with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
+            # IdP responds 200 but the body carries no access_token.
+            mock_handler.get_access_token_from_refresh_token.return_value = {
+                "refresh_token": "new_idp_refresh_token",
+                "expires_in": 3600,
+            }
+
+            with pytest.raises(HTTPException) as exc_info:
+                await controller.handle_refresh_token_grant_pydantic(
+                    token_request, oauth_service
+                )
+
+        assert exc_info.value.status_code == 400
+        assert _detail(exc_info.value)["error"] == "invalid_grant"
+        assert (
+            "Refresh failed; re-authentication required"
+            in _detail(exc_info.value)["error_description"]
+        )
+        # No token row is written / rotated on this failure path.
+        oauth_service.rotate_refresh_token.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_refresh_without_idp_token_raises_invalid_grant(self):
