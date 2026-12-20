@@ -730,6 +730,53 @@ class TestLocalDevelopmentBodyReplay:
         assert received["auth"] == "Bearer dev-token"
         assert received["body"] == b'{"jsonrpc":"2.0","id":2,"method":"tools/call"}'
 
+    @pytest.mark.asyncio
+    async def test_replay_sends_body_once_then_empty_terminated_messages(self):
+        """The replayed receive() re-sends the cached body exactly once and
+        then hands out empty, terminated messages -- never a re-send that
+        could hang a re-reading client, never a fabricated disconnect
+        (issue #56).
+
+        Driven through dispatch() so the rebuilt Request (and its replay
+        closure) is captured directly: end-to-end, the body is instead
+        delivered via BaseHTTPMiddleware's own _CachedRequest, so a
+        second raw read through the full stack would block on the server
+        receive rather than exercising this closure.
+        """
+        payload = b'{"jsonrpc":"2.0","id":3,"method":"tools/call"}'
+        captured: dict = {}
+
+        async def fake_call_next(request):
+            captured["request"] = request
+            return Response(status_code=200)
+
+        mock_request = Mock()
+        mock_request.url.path = "/mcp"
+        mock_request.method = "POST"
+        mock_request.body = AsyncMock(return_value=payload)
+        mock_request.scope = {"type": "http", "headers": []}
+
+        with (
+            patch("legifrance_mcp.src.api.settings") as mock_settings,
+            patch("legifrance_mcp.src.api._local_development_token", "dev-token"),
+        ):
+            mock_settings.USE_EXTERNAL_BROWSER_AUTH = True
+            middleware = LocalDevelopmentAuthorizationMiddleware(app=Mock())
+            response = await middleware.dispatch(mock_request, fake_call_next)
+
+        assert response.status_code == 200
+        receive = captured["request"].receive
+
+        first = await receive()
+        assert first == {"type": "http.request", "body": payload, "more_body": False}
+        # Every further read is an empty, terminated message.
+        for _ in range(2):
+            assert await receive() == {
+                "type": "http.request",
+                "body": b"",
+                "more_body": False,
+            }
+
 
 class TestServerVersion:
     """/health reports the installed package version, not a hardcoded literal."""
@@ -783,6 +830,20 @@ class TestWellKnownEndpoints:
 
         assert result["issuer"] == "http://localhost:5001"
         assert result["token_endpoint"] == "http://localhost:5001/auth/token"
+
+    @pytest.mark.asyncio
+    async def test_introspection_metadata_omits_unauthenticated_method(self):
+        """Neither discovery document may advertise "none" for the
+        introspection endpoint, which rejects unauthenticated requests
+        (issue #43)."""
+        protected = await well_known_oauth_protected_resource()
+        auth_server = await well_known_oauth_authorization_server()
+
+        for result in (protected, auth_server):
+            methods = result["introspection_endpoint_auth_methods_supported"]
+            assert "none" not in methods
+            assert "client_secret_basic" in methods
+            assert "client_secret_post" in methods
 
 
 class TestGetOauthServiceProvider:

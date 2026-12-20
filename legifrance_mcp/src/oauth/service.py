@@ -253,16 +253,19 @@ class OAuthService:
         new_token: str,
         scope: Optional[str] = None,
     ) -> bool:
-        """Rotate a refresh token: persist the new one, invalidate the old.
+        """Rotate a refresh token: persist the new one, then invalidate the old.
 
         The new row is stored first, so a storage failure leaves the old
         token usable rather than destroying it; the old row is deleted
-        only once the replacement is safely persisted.
+        only once the replacement is safely persisted. The deletion is
+        the race gate: if the old token is already gone (a concurrent
+        refresh of the same token consumed it first), this returns False
+        and the caller must not hand out the new credential.
         """
         if not await self.store_idp_refresh_token(client_id, new_token, scope):
             return False
         if old_token != new_token:
-            await self.storage.delete_refresh_token(old_token)
+            return await self.storage.delete_refresh_token(old_token)
         return True
 
     async def revoke_token(
