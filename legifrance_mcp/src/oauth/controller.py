@@ -201,6 +201,12 @@ async def handle_authorize(request: Request, oauth_service: OAuthService) -> Res
                 },
             )
 
+        # Build the IdP authorization URL before mutating anything: if URL
+        # generation fails, no authorization code is created and the
+        # session is left untouched, instead of a half-populated session
+        # (and an orphaned code) behind a 500.
+        authorization_url, idp_state = OAuth2Handler.get_authorization_url()
+
         # Generate authorization code
         auth_code = await oauth_service.create_authorization_code(
             client_id,
@@ -219,12 +225,10 @@ async def handle_authorize(request: Request, oauth_service: OAuthService) -> Res
             "code_challenge_method": code_challenge_method,
             "auth_code": auth_code,
             "state": state,
+            # Persist the IdP-generated state so the callback can verify
+            # the state echoed back by the IdP (login-CSRF protection).
+            "idp_state": idp_state,
         }
-
-        # Persist the IdP-generated state in the session so the callback can
-        # verify the state echoed back by the IdP (login-CSRF protection).
-        authorization_url, idp_state = OAuth2Handler.get_authorization_url()
-        request.session["user_details"]["idp_state"] = idp_state
 
         return RedirectResponse(url=authorization_url, status_code=302)
 
@@ -393,6 +397,23 @@ async def handle_authorization_code_grant(
                 },
             )
 
+    # Bind the code to the client it was issued to (RFC 6749 §4.1.3): a
+    # valid code presented by a different client is rejected. When the
+    # client does not identify itself (Cursor compatibility mode) there is
+    # nothing to bind and the check is skipped.
+    if token_request.client_id is not None and token_request.client_id != code_data.get(
+        "client_id"
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_grant",
+                "error_description": (
+                    "Authorization code was issued to a different client"
+                ),
+            },
+        )
+
     # Verify redirect URI matches
     if token_request.redirect_uri != code_data["redirect_uri"]:
         raise HTTPException(
@@ -485,6 +506,21 @@ async def handle_refresh_token_grant_pydantic(
                 },
             )
 
+    # Bind the refresh token to the client it was issued to (RFC 6749 §6):
+    # presenting it from a different client is rejected. Skipped when the
+    # client does not identify itself (Cursor compatibility mode).
+    if (
+        token_request.client_id is not None
+        and token_request.client_id != refresh_data.get("client_id")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_grant",
+                "error_description": "Refresh token was issued to a different client",
+            },
+        )
+
     # Exchange the IdP refresh token stored at authorization-code time.
     idp_refresh_token = refresh_data.get("idp_refresh_token")
     if not idp_refresh_token:
@@ -537,12 +573,26 @@ async def handle_refresh_token_grant_pydantic(
     new_idp_refresh_token = idp_token_response.get("refresh_token")
     if new_idp_refresh_token:
         oauth_response["refresh_token"] = new_idp_refresh_token
-        await oauth_service.rotate_refresh_token(
+        rotated = await oauth_service.rotate_refresh_token(
             token_request.refresh_token,
             refresh_data["client_id"],
             new_idp_refresh_token,
             refresh_data.get("scope"),
         )
+        if not rotated:
+            # The old refresh token was already consumed (a concurrent
+            # refresh of the same token won the race) or the rotated pair
+            # could not be persisted: refuse to hand out a second live
+            # credential. The client must re-authenticate.
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "invalid_grant",
+                    "error_description": (
+                        "Refresh token was already used; re-authentication required"
+                    ),
+                },
+            )
 
     return oauth_response
 
@@ -720,6 +770,10 @@ async def handle_revoke(request: Request, oauth_service: OAuthService) -> Respon
     so the endpoint cannot be used to probe token validity. Client
     authentication is optional (discovery advertises ``none``); when
     credentials are supplied they are validated like every other endpoint.
+
+    Revocation is local-only: refresh tokens are deleted from storage,
+    while access tokens stay active at the IdP until they expire (liveness
+    is delegated to introspection). The 200 body says so explicitly.
     """
     try:
         # Handle different content types (mirrors handle_introspect).
@@ -794,8 +848,21 @@ async def handle_revoke(request: Request, oauth_service: OAuthService) -> Respon
                     )
 
         await oauth_service.revoke_token(token, token_type_hint)
-        # RFC 7009: always 200, regardless of whether the token existed.
-        return Response(status_code=200)
+        # RFC 7009: always 200, regardless of whether the token existed
+        # (no validity oracle -- the body is static). State explicitly
+        # that revocation is local-only: access tokens are validated
+        # against the IdP via introspection and are not revoked there.
+        return JSONResponse(
+            status_code=200,
+            content={
+                "note": (
+                    "Revocation applies to tokens stored on this server "
+                    "(refresh tokens). Access tokens are validated against "
+                    "the identity provider via introspection and are not "
+                    "revoked there; they remain active until they expire."
+                )
+            },
+        )
 
     except HTTPException:
         raise

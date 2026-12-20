@@ -1,3 +1,4 @@
+import json
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -1285,6 +1286,9 @@ class TestOAuthControllerHandleRevoke:
         oauth_service.revoke_token.assert_called_once_with("refresh123", None)
         oauth_service.validate_client.assert_not_called()
         assert result.status_code == 200
+        # The static 200 body must state explicitly that revocation is
+        # local-only -- it may not imply the IdP token is deactivated.
+        assert "identity provider" in json.loads(bytes(result.body))["note"]
 
     @pytest.mark.asyncio
     async def test_handle_revoke_passes_type_hint(self):
@@ -2064,6 +2068,44 @@ class TestRefreshTokenGrantEdgeCases:
         )
         oauth_service.rotate_refresh_token.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_refresh_grant_rotation_failure_raises_invalid_grant(self):
+        """A lost rotation race (old token already consumed) issues nothing."""
+        from legifrance_mcp.src.oauth.models import RefreshTokenRequest
+
+        token_request = RefreshTokenRequest(
+            grant_type="refresh_token",
+            refresh_token="valid_refresh_token",
+            client_id="test_client",
+            client_secret="test_secret",
+            scope=None,
+        )
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.validate_refresh_token.return_value = {
+            "client_id": "test_client",
+            "scope": "read",
+            "idp_refresh_token": "idp_refresh_token",
+        }
+        oauth_service.validate_client.return_value = {"id": "test_client"}
+        oauth_service.rotate_refresh_token.return_value = False
+
+        with patch("legifrance_mcp.src.oauth.controller.OAuth2Handler") as mock_handler:
+            mock_handler.get_access_token_from_refresh_token.return_value = {
+                "access_token": "new_access_token",
+                "refresh_token": "new_refresh_token",
+                "expires_in": 7200,
+            }
+
+            with pytest.raises(HTTPException) as exc_info:
+                await controller.handle_refresh_token_grant_pydantic(
+                    token_request, oauth_service
+                )
+
+        assert exc_info.value.status_code == 400
+        assert _detail(exc_info.value)["error"] == "invalid_grant"
+        assert "already used" in _detail(exc_info.value)["error_description"]
+
 
 class TestClientCredentialsGrantEdgeCases:
     """Test handle_client_credentials_grant_pydantic edge cases."""
@@ -2316,3 +2358,81 @@ class TestCursorCompatibilityMode:
             # Reload once more with the flag back to its default so the
             # shared module state matches the rest of the suite.
             importlib.reload(models_module)
+
+
+class TestGrantClientBinding:
+    """RFC 6749 §4.1.3/§6: a granted token is bound to its issuing client.
+
+    Presenting a valid code/refresh token from a different client is
+    rejected even when the presenting client's own credentials are valid.
+    """
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_auth_code_grant_rejects_client_mismatch(self, mock_settings):
+        """A code issued to one client cannot be redeemed by another."""
+        mock_settings.COMPATIBLE_WITH_CURSOR = False
+
+        from legifrance_mcp.src.oauth.models import AuthorizationCodeTokenRequest
+
+        token_request = AuthorizationCodeTokenRequest(
+            grant_type="authorization_code",
+            code="valid_code",
+            client_id="attacker_client",
+            client_secret="attacker_secret",
+            redirect_uri="http://localhost:3000/callback",
+            code_verifier="test_verifier",
+        )
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.consume_authorization_code.return_value = {
+            "client_id": "victim_client",
+            "redirect_uri": "http://localhost:3000/callback",
+            "code_challenge": "test_challenge",
+            "scope": "read",
+        }
+        # The attacker's own credentials are valid -- the binding check
+        # must still reject the mismatched code.
+        oauth_service.validate_client.return_value = {"id": "attacker_client"}
+
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_authorization_code_grant(
+                token_request, oauth_service
+            )
+
+        assert exc_info.value.status_code == 400
+        assert _detail(exc_info.value)["error"] == "invalid_grant"
+        assert "different client" in _detail(exc_info.value)["error_description"]
+
+    @patch("legifrance_mcp.src.oauth.controller.settings")
+    @pytest.mark.asyncio
+    async def test_refresh_grant_rejects_client_mismatch(self, mock_settings):
+        """A refresh token issued to one client cannot be used by another."""
+        mock_settings.COMPATIBLE_WITH_CURSOR = False
+
+        from legifrance_mcp.src.oauth.models import RefreshTokenRequest
+
+        token_request = RefreshTokenRequest(
+            grant_type="refresh_token",
+            refresh_token="valid_refresh_token",
+            client_id="attacker_client",
+            client_secret="attacker_secret",
+            scope=None,
+        )
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.validate_refresh_token.return_value = {
+            "client_id": "victim_client",
+            "scope": "read",
+            "idp_refresh_token": "idp_refresh_token",
+        }
+        oauth_service.validate_client.return_value = {"id": "attacker_client"}
+
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_refresh_token_grant_pydantic(
+                token_request, oauth_service
+            )
+
+        assert exc_info.value.status_code == 400
+        assert _detail(exc_info.value)["error"] == "invalid_grant"
+        assert "different client" in _detail(exc_info.value)["error_description"]

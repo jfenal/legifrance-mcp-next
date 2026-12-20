@@ -34,7 +34,11 @@ jobs:
       run: uv sync --locked --extra dev --python ${{ matrix.python-version }}
 
     - name: Run tests with coverage
-      run: uv run pytest --cov=legifrance_mcp --cov-report=xml --cov-report=term-missing --cov-fail-under=90
+      # --python must match the sync step: uv run otherwise re-resolves the
+      # interpreter from .python-version (pinned to 3.12), recreates the venv
+      # and drops the dev extra, so the 3.13 matrix leg loses pytest.
+      # --extra dev keeps the dev tools installed even if a re-sync happens.
+      run: uv run --extra dev --python ${{ matrix.python-version }} pytest --cov=legifrance_mcp --cov-report=xml --cov-report=term-missing --cov-fail-under=90
 
     - name: Upload coverage reports to Codecov
       uses: codecov/codecov-action@v7
