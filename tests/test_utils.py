@@ -18,7 +18,7 @@ from legifrance_mcp.utils.pylogger import (
     get_uvicorn_log_config,
     setup_logging,
 )
-from legifrance_mcp.utils.redaction import TOOL_NAMES, redact_event
+from legifrance_mcp.utils.redaction import TOOL_NAMES, RedactFilter, redact_event
 
 
 @pytest.fixture
@@ -127,6 +127,33 @@ class TestLoggingSetup:
         logger = setup_logging("INFO")
         assert hasattr(logger, "info")
         logger.info("setup_logging smoke test")  # must not raise
+
+    def test_root_handlers_carry_a_redact_filter(self, clean_root_logger):
+        """Every root handler carries the stdlib redaction filter (#63)."""
+        setup_logging("INFO")
+        root = logging.getLogger()
+        assert root.handlers
+        for handler in root.handlers:
+            assert any(isinstance(f, RedactFilter) for f in handler.filters), (
+                f"{handler!r} must carry a RedactFilter"
+            )
+
+    def test_redacts_plain_stdlib_records(self, clean_root_logger, tmp_path):
+        """Third-party loggers bypass the structlog chain, so the root handler
+        filter is what stops a library's token/PII reaching the log file (#63).
+        """
+        log_file = tmp_path / "server.log"
+        setup_logging("INFO", log_file=log_file)
+
+        logging.getLogger("httpx").info(
+            "request to /v1/search?id=1a2B3c4D5e6F7g8H9i0J1k2L3m4N for a@b.example"
+        )
+
+        contents = log_file.read_text()
+        assert "1a2B3c4D5e6F7g8H9i0J1k2L3m4N" not in contents
+        assert "a@b.example" not in contents
+        assert "[redacted-id]" in contents
+        assert "[redacted-email]" in contents
 
     def test_setup_logging_creates_missing_log_file_parents(
         self, clean_root_logger, tmp_path

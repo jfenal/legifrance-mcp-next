@@ -30,7 +30,7 @@ jobs:
         persist-credentials: false
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@v10.4.2
       with:
         version: "latest"
 
@@ -38,7 +38,9 @@ jobs:
       run: uv sync --locked --extra dev --python ${{ env.PYTHON_VERSION }}
 
     - name: Run Pre Commit
-      run: uv run pre-commit run --all-files
+      # --extra dev / --python mirror the sync step: a bare `uv run` can
+      # recreate the venv from .python-version and drop the dev extra.
+      run: uv run --extra dev --python ${{ env.PYTHON_VERSION }} pre-commit run --all-files
 
     # The gitleaks pre-commit hook only scans staged changes; CI has none.
     # Install the binary directly (gitleaks-action is blocked by org allowlist).
