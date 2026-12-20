@@ -25,6 +25,18 @@ class TestApiConfig:
         with pytest.raises(ValueError, match="LEGIFRANCE_OAUTH_ID"):
             lc.get_legifrance_client()
 
+    def test_raises_when_secret_empty(self, monkeypatch):
+        """A configured-but-empty SecretStr("") must fail like a missing one (#44).
+
+        SecretStr("") is truthy, so a bare `not settings.X` check in _api_config
+        would let it through and surface later as an opaque PISTE auth error.
+        """
+        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_ID", "id")
+        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_SECRET", SecretStr(""))
+
+        with pytest.raises(ValueError, match="LEGIFRANCE_OAUTH_ID"):
+            lc.get_legifrance_client()
+
 
 class TestGetJudilibreClient:
     def test_raises_when_key_id_missing(self, monkeypatch):

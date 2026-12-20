@@ -30,7 +30,7 @@ from legifrance_mcp.src.rate_limit import (
     legifrance_limiter,
     wrap_with_rate_limit,
 )
-from legifrance_mcp.src.settings import settings
+from legifrance_mcp.src.settings import secret_is_set, settings
 from legifrance_mcp.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
@@ -42,7 +42,17 @@ _JUDILIBRE_URLS = {"sandbox": JUDILIBRE_SANDBOX_URL, "production": JUDILIBRE_PRO
 
 
 def _api_config() -> ApiConfig:
-    if not settings.LEGIFRANCE_OAUTH_ID or not settings.LEGIFRANCE_OAUTH_SECRET:
+    client_secret = settings.LEGIFRANCE_OAUTH_SECRET
+    # secret_is_set(): a SecretStr is always truthy, so a bare truthiness check
+    # would let a configured-but-empty secret (SecretStr("")) reach PISTE as an
+    # opaque auth error. The explicit `is None` clause keeps the type checker able
+    # to narrow client_secret to SecretStr before we unwrap it below (it cannot
+    # infer that from secret_is_set(), which only reports a bool).
+    if (
+        not settings.LEGIFRANCE_OAUTH_ID
+        or not secret_is_set(client_secret)
+        or client_secret is None
+    ):
         raise ValueError(
             "LEGIFRANCE_OAUTH_ID et LEGIFRANCE_OAUTH_SECRET doivent être définis"
         )
@@ -53,7 +63,7 @@ def _api_config() -> ApiConfig:
     )
     return ApiConfig(
         client_id=settings.LEGIFRANCE_OAUTH_ID,
-        client_secret=settings.LEGIFRANCE_OAUTH_SECRET.get_secret_value(),
+        client_secret=client_secret.get_secret_value(),
         token_url=token_url,
         api_url=api_url,
     )
