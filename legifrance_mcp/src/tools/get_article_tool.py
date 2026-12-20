@@ -9,6 +9,7 @@ from typing import Any, Dict
 
 from pylegifrance.fonds.code import Code
 from pylegifrance.models.code.enum import NomCode
+from starlette.concurrency import run_in_threadpool
 
 from legifrance_mcp.src.legifrance_client import (
     MAX_CHARS_SINGLE_DOCUMENT,
@@ -64,7 +65,11 @@ async def get_article(code_name: str, num: str) -> Dict[str, Any]:
                 f"Exemples de codes valides: {examples}, ...",
             )
 
-        article = Code(get_legifrance_client()).get_article(resolved.value, num)
+        # Blocking network I/O + rate-limit sleeps off the event loop so a
+        # throttled call can't freeze the HTTP transport (issue #48).
+        article = await run_in_threadpool(
+            Code(get_legifrance_client()).get_article, resolved.value, num
+        )
 
         return ok(
             "get_article",
@@ -74,9 +79,16 @@ async def get_article(code_name: str, num: str) -> Dict[str, Any]:
 
     except ValueError as e:
         # pylegifrance raises ValueError for both "article not found" and
-        # API-contract failures (e.g. an unresolvable code title). Only the
-        # former is a legitimate empty result; the latter must surface as an
-        # error instead of masquerading as "no article".
+        # API-contract failures (e.g. Code._resolve_code_cid raising
+        # "Code juridique introuvable: ..." when the API cannot resolve the
+        # code title at all). Only the former is a legitimate empty result;
+        # the latter means the requested code could not be served and must
+        # surface as an error instead of masquerading as "no article".
+        # Issue #54 suggested also matching "introuvable" as not-found;
+        # deliberately not done -- an unresolvable code is a caller/API
+        # contract failure, and "Aucun résultat" would wrongly imply the
+        # code simply does not exist. Pinned by
+        # test_non_not_found_valueerror_is_reported_as_error.
         message = str(e)
         if "non trouvé" in message.casefold():
             return ok("get_article", "Aucun résultat.", message)
