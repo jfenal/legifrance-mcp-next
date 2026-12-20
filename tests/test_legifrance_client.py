@@ -35,10 +35,23 @@ class TestGetJudilibreClient:
         with pytest.raises(ValueError, match="JUDILIBRE_API_KEY"):
             lc.get_judilibre_client()
 
+    def test_raises_when_key_id_empty(self, monkeypatch):
+        """A configured-but-empty key must fail like a missing one (#42/#44).
+
+        SecretStr("") is truthy, so a bare `not settings.X` check would let it
+        through and surface later as an opaque Judilibre auth error.
+        """
+        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_ID", "id")
+        monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_SECRET", SecretStr("secret"))
+        monkeypatch.setattr(lc.settings, "JUDILIBRE_API_KEY", SecretStr(""))
+
+        with pytest.raises(ValueError, match="JUDILIBRE_API_KEY"):
+            lc.get_judilibre_client()
+
     def test_constructs_and_caches_client(self, monkeypatch):
         monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_ID", "id")
         monkeypatch.setattr(lc.settings, "LEGIFRANCE_OAUTH_SECRET", SecretStr("secret"))
-        monkeypatch.setattr(lc.settings, "JUDILIBRE_API_KEY", "key-id")
+        monkeypatch.setattr(lc.settings, "JUDILIBRE_API_KEY", SecretStr("key-id"))
 
         with patch.object(lc, "JudilibreClient") as mock_cls:
             first = lc.get_judilibre_client()
