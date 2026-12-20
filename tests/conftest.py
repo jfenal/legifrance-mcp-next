@@ -5,6 +5,41 @@ from unittest.mock import Mock
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolate_ambient_credentials(monkeypatch):
+    """Keep a developer's ambient ``.env`` credentials out of the test session.
+
+    ``Settings`` is a module-level singleton built at import time, so
+    ``monkeypatch.setenv()`` alone cannot reach it: code that did
+    ``from legifrance_mcp.src.settings import settings`` holds a reference to
+    the same object. Patching the attributes on that shared object is what
+    actually neutralizes the keys for every consumer at test time. The
+    Légifrance/Judilibre vars are also dropped from ``os.environ`` so a
+    re-instantiated ``Settings()`` (or a spawned subprocess) cannot pick them
+    back up. ``monkeypatch`` restores everything after each test.
+
+    Tests that need credentials must set them explicitly (see the
+    ``piste_credentials`` fixture in ``test_tools.py``), which runs after this
+    one and overrides the neutralized values.
+    """
+    from legifrance_mcp.src import settings as settings_module
+
+    monkeypatch.setattr(
+        settings_module.settings, "LEGIFRANCE_OAUTH_ID", "", raising=False
+    )
+    # LEGIFRANCE_OAUTH_SECRET and JUDILIBRE_API_KEY are Optional[SecretStr];
+    # neutralize them with None (not "") so the value still matches the field's
+    # type contract. Consumers treat both None and an empty secret as "missing".
+    monkeypatch.setattr(
+        settings_module.settings, "LEGIFRANCE_OAUTH_SECRET", None, raising=False
+    )
+    monkeypatch.setattr(
+        settings_module.settings, "JUDILIBRE_API_KEY", None, raising=False
+    )
+    for var in ("LEGIFRANCE_OAUTH_ID", "LEGIFRANCE_OAUTH_SECRET", "JUDILIBRE_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.fixture
 def mock_settings():
     """Provide mock settings for testing."""
