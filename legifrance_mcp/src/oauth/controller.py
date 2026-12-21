@@ -15,6 +15,7 @@ from urllib.parse import urlencode, urlparse
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from legifrance_mcp.src.settings import settings
 from legifrance_mcp.utils.pylogger import get_python_logger
@@ -22,7 +23,6 @@ from legifrance_mcp.utils.pylogger import get_python_logger
 from .handler import OAuth2Handler
 from .models import (
     AuthorizationCodeTokenRequest,
-    ClientCredentialsTokenRequest,
     ClientRegistrationRequest,
     ClientRegistrationResponse,
     RefreshTokenRequest,
@@ -82,8 +82,8 @@ async def handle_callback(request: Request, oauth_service: OAuthService) -> Resp
         )
 
     try:
-        token_set_from_code = (
-            OAuth2Handler.get_access_token_from_authorization_code_flow(code, state)
+        token_set_from_code = await run_in_threadpool(
+            OAuth2Handler.get_access_token_from_authorization_code_flow, code, state
         )
     except Exception as e:
         # The IdP may reject the code (expired, already redeemed, provider
@@ -99,6 +99,10 @@ async def handle_callback(request: Request, oauth_service: OAuthService) -> Resp
         )
 
     logger.debug("Access token obtained successfully")
+
+    # Clear the pending authorize state once the IdP exchange succeeds so
+    # the callback URL cannot be replayed against the same session.
+    request.session.pop("user_details", None)
 
     if settings.USE_EXTERNAL_BROWSER_AUTH:
         access_token = token_set_from_code.get("access_token")
@@ -319,20 +323,6 @@ async def handle_token(request: Request, oauth_service: OAuthService) -> Dict[st
                         "error_description": f"Invalid refresh_token request: {str(e)}",
                     },
                 )
-        elif grant_type == "client_credentials":
-            try:
-                credentials_request = ClientCredentialsTokenRequest(**request_data)
-                return await handle_client_credentials_grant_pydantic(
-                    credentials_request, oauth_service
-                )
-            except ValidationError as e:
-                raise HTTPException(
-                    status_code=400,
-                    detail={
-                        "error": "invalid_request",
-                        "error_description": f"Invalid client_credentials request: {str(e)}",
-                    },
-                )
         else:
             raise HTTPException(
                 status_code=400,
@@ -447,32 +437,37 @@ async def handle_authorization_code_grant(
                 },
             )
 
-    # Return OAuth response with IdP tokens if available
-    oauth_response = {
-        "access_token": "oauth_access_token_placeholder",
+    # Return OAuth response with real IdP tokens; never fabricate a placeholder.
+    idp_tokens = code_data.get("idp_token") or {}
+    access_token = idp_tokens.get("access_token")
+    if not access_token:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_grant",
+                "error_description": (
+                    "Authorization code has no identity provider access token"
+                ),
+            },
+        )
+
+    oauth_response: Dict[str, Any] = {
+        "access_token": access_token,
         "token_type": "Bearer",
-        "expires_in": 3600,
+        "expires_in": idp_tokens.get("expires_in", 3600),
         "scope": code_data.get("scope", "read"),
     }
 
-    # Include IdP tokens if available from the code
-    idp_tokens = code_data.get("idp_token") or {}
-    if idp_tokens:
-        oauth_response["access_token"] = idp_tokens.get(
-            "access_token", oauth_response["access_token"]
+    idp_refresh_token = idp_tokens.get("refresh_token")
+    if idp_refresh_token:
+        oauth_response["refresh_token"] = idp_refresh_token
+        # Persist the IdP refresh token so the refresh grant can
+        # exchange it later.
+        await oauth_service.store_idp_refresh_token(
+            code_data["client_id"],
+            idp_refresh_token,
+            code_data.get("scope"),
         )
-        idp_refresh_token = idp_tokens.get("refresh_token")
-        if idp_refresh_token:
-            oauth_response["refresh_token"] = idp_refresh_token
-            # Persist the IdP refresh token so the refresh grant can
-            # exchange it later. Nothing was stored before, so the refresh
-            # grant could never refresh anything and always fell through
-            # to a placeholder response.
-            await oauth_service.store_idp_refresh_token(
-                code_data["client_id"],
-                idp_refresh_token,
-                code_data.get("scope"),
-            )
 
     return oauth_response
 
@@ -549,8 +544,8 @@ async def handle_refresh_token_grant_pydantic(
         )
 
     try:
-        idp_token_response = OAuth2Handler.get_access_token_from_refresh_token(
-            idp_refresh_token
+        idp_token_response = await run_in_threadpool(
+            OAuth2Handler.get_access_token_from_refresh_token, idp_refresh_token
         )
     except Exception as e:
         logger.error(f"Failed to refresh token with identity provider: {e}")
@@ -609,43 +604,6 @@ async def handle_refresh_token_grant_pydantic(
     return oauth_response
 
 
-async def handle_client_credentials_grant_pydantic(
-    token_request: ClientCredentialsTokenRequest, oauth_service: OAuthService
-) -> Dict[str, Any]:
-    """Handle client credentials grant with Pydantic validation."""
-    # Validate client credentials. Cursor compatibility mode only relaxes
-    # the requirement that a client identify itself at all; a client_id
-    # presented under Cursor mode is still authenticated.
-    if token_request.client_id is not None:
-        client = await oauth_service.validate_client(
-            token_request.client_id, token_request.client_secret
-        )
-        if not client:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "invalid_client",
-                    "error_description": "Invalid client credentials",
-                },
-            )
-    elif not settings.COMPATIBLE_WITH_CURSOR:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "invalid_client",
-                "error_description": "Client ID is required",
-            },
-        )
-
-    # Generate access token for client credentials flow
-    return {
-        "access_token": "client_credentials_access_token_placeholder",
-        "token_type": "Bearer",
-        "expires_in": 3600,
-        "scope": token_request.scope or "client",
-    }
-
-
 async def handle_register(
     request: Request, oauth_service: OAuthService
 ) -> ClientRegistrationResponse:
@@ -672,6 +630,14 @@ async def handle_register(
             detail={
                 "error": "invalid_request",
                 "error_description": f"Invalid registration request: {str(e)}",
+            },
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "invalid_request",
+                "error_description": str(e),
             },
         )
     except Exception as e:
@@ -761,7 +727,9 @@ async def handle_introspect(
                 },
             )
 
-        introspection_result = OAuth2Handler.introspect_token(token)
+        introspection_result = await run_in_threadpool(
+            OAuth2Handler.introspect_token, token
+        )
         return introspection_result
 
     except HTTPException:

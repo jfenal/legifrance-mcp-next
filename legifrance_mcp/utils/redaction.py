@@ -99,7 +99,7 @@ class RedactFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        """Redact the record's message in place; never drops the record."""
+        """Redact the record's message and traceback in place; never drops the record."""
         message = record.getMessage()
         redacted = redact(message, preserve=TOOL_NAMES)
         if redacted is not None and redacted != message:
@@ -107,4 +107,9 @@ class RedactFilter(logging.Filter):
             # Drop the args so the formatter cannot re-interpolate the
             # original (unredacted) values into the message we just replaced.
             record.args = ()
+        if record.exc_info and not record.exc_text:
+            formatter = logging.Formatter()
+            exc_text = formatter.formatException(record.exc_info)
+            record.exc_text = redact(exc_text, preserve=TOOL_NAMES)
+            record.exc_info = None
         return True

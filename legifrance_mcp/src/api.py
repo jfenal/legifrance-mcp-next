@@ -194,9 +194,16 @@ class LocalDevelopmentAuthorizationMiddleware(BaseHTTPMiddleware):
         global _local_development_token
 
         if _local_development_token:
-            request.headers.__dict__["_list"].append(
+            headers = [
+                (k, v)
+                for k, v in request.scope.get("headers", [])
+                if k.lower() != b"authorization"
+            ]
+            headers.append(
                 (b"authorization", f"Bearer {_local_development_token}".encode())
             )
+            request.scope["headers"] = headers
+            request = Request(request.scope, request.receive)
             return await call_next(request)
 
         try:
@@ -268,7 +275,7 @@ app.add_middleware(
     session_cookie="mcp_session",
     max_age=60 * 60 * 24,  # 1 day
     same_site="lax",
-    https_only=False,
+    https_only=settings.ENVIRONMENT.lower() == "production",
 )
 
 
@@ -368,7 +375,6 @@ async def well_known_oauth_authorization_server():
         "grant_types_supported": [
             "authorization_code",
             "refresh_token",
-            "client_credentials",
         ],
         "token_endpoint_auth_methods_supported": [
             "client_secret_basic",

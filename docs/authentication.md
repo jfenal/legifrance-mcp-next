@@ -167,7 +167,7 @@ Cursor's MCP client does not send `client_id` in the token request body, and it 
 
 - Makes `client_id` **optional** in token request models (instead of required)
 - **Skips PKCE verification** during the authorization code exchange
-- **Skips client credential validation** in the refresh token and client credentials grant flows
+- **Skips client credential validation** in the refresh token grant flow
 
 This allows Cursor to complete the OAuth flow without modification on the client side.
 
@@ -224,7 +224,7 @@ The OAuth implementation lives in `legifrance_mcp/src/oauth/` with these compone
 |---|---|
 | `models.py` | Pydantic models for token requests, client registration, authorization |
 | `handler.py` | Low-level OAuth2 operations (authorization URLs, token exchange, PKCE) |
-| `controller.py` | Business logic for each grant type (auth code, refresh, client credentials) |
+| `controller.py` | Business logic for each grant type (auth code, refresh) |
 | `routes.py` | FastAPI route definitions (`/auth/authorize`, `/auth/token`, `/auth/register`, etc.) |
 | `service.py` | OAuth service initialization and storage integration |
 

@@ -910,6 +910,12 @@ class TestRechercherTexteLegal:
         assert "Pistes pour relancer" in result["message"]
         assert "rechercher_code" in result["message"]
 
+    async def test_blank_text_id_returns_error(self):
+        """Empty/whitespace text_id is rejected before hitting the API."""
+        result = await rechercher_dans_texte_legal(text_id="   ")
+        assert result["status"] == "error"
+        assert "text_id" in result["error"]
+
     async def test_text_id_only_empty_result_has_no_term_hints(self):
         """A text_id-only lookup has no terms to broaden -- no retry hints,
         but the sibling redirects still apply."""

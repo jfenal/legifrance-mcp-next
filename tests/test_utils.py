@@ -13,7 +13,6 @@ from legifrance_mcp.utils.pylogger import (
     _clear_handlers,
     _configure_third_party_loggers,
     _setup_logger,
-    force_reconfigure_all_loggers,
     get_python_logger,
     get_uvicorn_log_config,
     setup_logging,
@@ -54,7 +53,7 @@ class TestPyloggerStreamSeparation:
     """
 
     def test_logs_go_to_stderr_not_stdout(self, clean_root_logger, capsys):
-        force_reconfigure_all_loggers("INFO")
+        setup_logging("INFO")
         logging.getLogger("legifrance_mcp.test_stream_separation").info("hello")
 
         captured = capsys.readouterr()
@@ -62,7 +61,7 @@ class TestPyloggerStreamSeparation:
         assert "hello" in captured.err
 
     def test_root_logger_has_no_stdout_handler(self, clean_root_logger):
-        force_reconfigure_all_loggers("INFO")
+        setup_logging("INFO")
 
         for handler in logging.getLogger().handlers:
             stream = getattr(handler, "stream", None)
@@ -73,7 +72,7 @@ class TestPyloggerStreamSeparation:
     ):
         log_file = tmp_path / "legifrance-mcp.log"
 
-        force_reconfigure_all_loggers("INFO", log_file=log_file)
+        setup_logging("INFO", log_file=log_file)
         logging.getLogger("legifrance_mcp.test_file_logging").warning(
             "file test message"
         )
@@ -86,7 +85,7 @@ class TestPyloggerStreamSeparation:
     ):
         log_file = tmp_path / "legifrance-mcp.log"
 
-        force_reconfigure_all_loggers("INFO", log_file=log_file)
+        setup_logging("INFO", log_file=log_file)
         logging.getLogger("legifrance_mcp.test_file_debug").debug("debug detail")
 
         captured = capsys.readouterr()
@@ -94,7 +93,7 @@ class TestPyloggerStreamSeparation:
         assert "debug detail" in log_file.read_text()  # file keeps full detail
 
     def test_no_log_file_by_default(self, clean_root_logger):
-        force_reconfigure_all_loggers("INFO")
+        setup_logging("INFO")
 
         file_handlers = [
             h
@@ -517,51 +516,6 @@ class TestPylogger:
         except ImportError as e:
             pytest.fail(f"Module should be importable: {e}")
 
-    # Tests for force_reconfigure_all_loggers()
-    @patch("legifrance_mcp.utils.pylogger.get_python_logger")
-    def test_force_reconfigure_all_loggers_default_level(self, mock_get_logger):
-        """Test force_reconfigure_all_loggers with default log level."""
-        # Arrange
-        mock_get_logger.return_value = Mock()
-
-        # Act
-        force_reconfigure_all_loggers()
-
-        # Assert
-        mock_get_logger.assert_called_once_with("INFO", log_file=None)
-
-    @patch("legifrance_mcp.utils.pylogger.get_python_logger")
-    def test_force_reconfigure_all_loggers_custom_level(self, mock_get_logger):
-        """Test force_reconfigure_all_loggers with custom log level."""
-        # Arrange
-        mock_get_logger.return_value = Mock()
-        custom_level = "DEBUG"
-
-        # Act
-        force_reconfigure_all_loggers(custom_level)
-
-        # Assert
-        mock_get_logger.assert_called_once_with(custom_level, log_file=None)
-
-    @patch("legifrance_mcp.utils.pylogger._LOGGING_CONFIGURED", True)
-    @patch("legifrance_mcp.utils.pylogger.get_python_logger")
-    def test_force_reconfigure_resets_global_flag(self, mock_get_logger):
-        """Test that force_reconfigure_all_loggers resets the global configuration flag."""
-        # Arrange
-        mock_get_logger.return_value = Mock()
-
-        # Verify initial state
-        import legifrance_mcp.utils.pylogger as pylogger_module
-
-        pylogger_module._LOGGING_CONFIGURED = True
-
-        # Act
-        force_reconfigure_all_loggers()
-
-        # Assert - the function should reset the flag and then call get_python_logger
-        # which will set it back to True
-        mock_get_logger.assert_called_once_with("INFO", log_file=None)
-
     # Tests for get_uvicorn_log_config()
     def test_get_uvicorn_log_config_default_level(self):
         """Test get_uvicorn_log_config with default log level."""
@@ -786,17 +740,3 @@ class TestPylogger:
         # Assert
         assert first_call_count == 1
         assert second_call_count == 1  # Should still be 1, not 2
-
-    def test_global_state_management_with_force_reconfigure(self):
-        """Test that force_reconfigure properly manages global state."""
-        # Arrange
-        import legifrance_mcp.utils.pylogger as pylogger_module
-
-        # Set initial state
-        pylogger_module._LOGGING_CONFIGURED = True
-
-        # Act
-        force_reconfigure_all_loggers()
-
-        # Assert - the flag should be True after force_reconfigure (since it calls get_python_logger)
-        assert pylogger_module._LOGGING_CONFIGURED is True

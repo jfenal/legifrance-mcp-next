@@ -1,6 +1,9 @@
 """Tests for the shared text-redaction helper."""
 
-from legifrance_mcp.utils.redaction import redact
+import logging
+import sys
+
+from legifrance_mcp.utils.redaction import RedactFilter, redact
 
 
 class TestRedact:
@@ -36,3 +39,29 @@ class TestRedact:
     def test_clean_text_unchanged(self):
         text = "tool returned an empty result"
         assert redact(text) == text
+
+
+class TestRedactFilter:
+    def test_redacts_exc_info_traceback(self):
+        """Secrets inside stdlib exception tracebacks must be redacted."""
+        secret = "SuperSecretTokenValue1234567890"
+        try:
+            raise RuntimeError(f"failed with {secret} and alice@example.com")
+        except RuntimeError:
+            record = logging.LogRecord(
+                name="test",
+                level=logging.ERROR,
+                pathname=__file__,
+                lineno=1,
+                msg="boom",
+                args=(),
+                exc_info=sys.exc_info(),
+            )
+
+        assert RedactFilter().filter(record) is True
+        assert record.exc_info is None
+        assert record.exc_text is not None
+        assert secret not in record.exc_text
+        assert "alice@example.com" not in record.exc_text
+        assert "[redacted-id]" in record.exc_text
+        assert "[redacted-email]" in record.exc_text

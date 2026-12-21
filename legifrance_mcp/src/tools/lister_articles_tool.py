@@ -236,18 +236,21 @@ async def lister_articles(
         page_entries = entries[start : start + effective_page_size]
         output = _render_entries(code_title, section, page_entries, start, total)
         truncated = truncate(output, MAX_CHARS_SINGLE_DOCUMENT)
-        shown = start + len(page_entries)
+        end = start + len(page_entries)
         if truncated != output:
             # The size cap cut the list short: claiming every article on this
             # page was "affiché" would overcount what the caller can see.
             message = (
-                f"{shown} article(s) listés sur {total} — affichage tronqué "
-                "(limite de taille) ; consultez get_article article par "
-                "article."
+                f"{len(page_entries)} article(s) listés ({start + 1}-{end} sur "
+                f"{total}) — affichage tronqué (limite de taille) ; consultez "
+                "get_article article par article."
             )
         else:
-            message = f"{shown} article(s) affiché(s) sur {total}."
-            if shown < total:
+            message = (
+                f"{len(page_entries)} article(s) affiché(s) "
+                f"({start + 1}-{end} sur {total})."
+            )
+            if end < total:
                 message += (
                     f" Page {effective_page} affichée — d'autres articles "
                     "existent, utilisez page pour les consulter."

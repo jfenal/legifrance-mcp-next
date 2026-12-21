@@ -13,9 +13,11 @@ data:
   # with it (LEGIFRANCE_OAUTH_ID/SECRET, JUDILIBRE_API_KEY) are in
   # secret.yaml, same variable names as .env.example/settings.py.
   PISTE_ENV: "production"
-  CORS_ENABLED: "true"
+  CORS_ENABLED: "false"
+  # If enabling CORS in production, set explicit origins in CORS_ORIGINS
+  # (never leave it at the wildcard default "*").
   ENVIRONMENT: "production"
-  ENABLE_AUTH: "false"
+  ENABLE_AUTH: "true"
   SSO_CALLBACK_URL: ""
   SSO_AUTHORIZATION_URL: ""
   SSO_TOKEN_URL: ""

@@ -101,8 +101,8 @@ def verify_code_challenge(
         # Base64url encode the hash (without padding)
         computed_challenge = base64url_encode(hash_bytes)
 
-        # Compare with the provided code challenge
-        return computed_challenge == code_challenge
+        # Compare with the provided code challenge (constant-time)
+        return hmac.compare_digest(computed_challenge, code_challenge)
 
     except Exception as e:
         logger.error(f"PKCE verification failed with error: {e}")
@@ -225,13 +225,9 @@ class OAuthService:
         """Register a new OAuth client.
 
         If a client with the same name and redirect URIs already exists,
-        its secret is rotated and returned rather than re-disclosing (or
-        reusing) a previous one: only the PBKDF2 hash of a client secret
-        is ever persisted (see :func:`hash_client_secret`), so a
-        previously issued plaintext secret cannot be recovered to return
-        it again. The insert-or-rotate is a single atomic statement in
-        storage, so two concurrent registrations of the same client
-        resolve to one winner instead of a check-then-insert race.
+        a ``ValueError`` is raised (mapped to HTTP 409 Conflict) so an
+        unauthenticated caller cannot rotate or hijack an existing
+        client's secret.
         """
         client_id = generate_random_string(16)
         plaintext_secret = generate_random_string(32)
@@ -252,14 +248,7 @@ class OAuthService:
             logger.error(f"Failed to persist client registration for '{client_name}'")
             raise RuntimeError("Failed to persist client registration")
 
-        if row["id"] == client_data["id"]:
-            logger.info(
-                f"New client registered: {client_data['id']} for '{client_name}'"
-            )
-        else:
-            logger.info(
-                f"Rotated secret for existing client '{client_name}': {row['id']}"
-            )
+        logger.info(f"New client registered: {client_data['id']} for '{client_name}'")
 
         return {
             "client_id": row["id"],
@@ -298,20 +287,23 @@ class OAuthService:
         new_token: str,
         scope: Optional[str] = None,
     ) -> bool:
-        """Rotate a refresh token: persist the new one, then invalidate the old.
+        """Atomically rotate a refresh token in storage.
 
-        The new row is stored first, so a storage failure leaves the old
-        token usable rather than destroying it; the old row is deleted
-        only once the replacement is safely persisted. The deletion is
-        the race gate: if the old token is already gone (a concurrent
-        refresh of the same token consumed it first), this returns False
-        and the caller must not hand out the new credential.
+        Delegates to ``StorageService.rotate_refresh_token`` so deleting
+        ``old_token`` and inserting ``new_token`` run inside a single
+        transaction: if ``old_token`` was already consumed by a concurrent
+        refresh, ``new_token`` is never left orphaned in the database.
         """
-        if not await self.store_idp_refresh_token(client_id, new_token, scope):
-            return False
-        if old_token != new_token:
-            return await self.storage.delete_refresh_token(old_token)
-        return True
+        return await self.storage.rotate_refresh_token(
+            old_token,
+            new_token,
+            {
+                "client_id": client_id,
+                "scope": scope,
+                "expires_at": time.time() + self.REFRESH_TOKEN_TTL_SECONDS,
+                "idp_refresh_token": new_token,
+            },
+        )
 
     async def revoke_token(
         self, token: str, token_type_hint: Optional[str] = None

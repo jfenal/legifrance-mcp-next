@@ -9,11 +9,7 @@ from legifrance_mcp.utils.pylogger import get_python_logger
 
 logger = get_python_logger()
 
-INTROSPECTION_MODE_RFC7662 = "rfc7662"
 INTROSPECTION_MODE_TOKENINFO = "tokeninfo"
-SUPPORTED_INTROSPECTION_MODES = frozenset(
-    {INTROSPECTION_MODE_RFC7662, INTROSPECTION_MODE_TOKENINFO}
-)
 
 
 class TokenIntrospector(ABC):
@@ -99,7 +95,7 @@ class TokenInfoIntrospector(TokenIntrospector):
                 normalized["exp"] = int(normalized["exp"])
 
             aud = normalized.get("aud") or normalized.get("azp")
-            if aud and client_id and aud != client_id:
+            if client_id and (not aud or aud != client_id):
                 return {
                     "active": False,
                     "error": "audience_mismatch",

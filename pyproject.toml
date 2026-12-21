@@ -43,7 +43,7 @@ dependencies = [
     # Tracks https://github.com/pylegifrance/pylegifrance/pull/79 (direct
     # PISTE auth, Judilibre support, several bug fixes) -- switch to a
     # released version of upstream pylegifrance once that PR lands.
-    "pylegifrance @ git+https://github.com/jfenal/pylegifrance@direct-piste-integration",
+    "pylegifrance @ git+https://github.com/jfenal/pylegifrance@06cb5913b739407bfb1a40ba886ff9c331227e4f",
     "simplemma>=2.0.0",
 ]
 

@@ -104,71 +104,6 @@ class TestStorageServiceConnection:
         # Should not raise exception
         await service.disconnect()
 
-    @pytest.mark.asyncio
-    async def test_is_healthy_with_pool(self):
-        """Test health check with active pool."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_pool = AsyncMock()
-
-        # Create a proper async context manager mock
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-
-        service.pool = mock_pool
-
-        result = await service.is_healthy()
-
-        assert result is True
-        mock_conn.execute.assert_called_once_with("SELECT 1")
-
-    @pytest.mark.asyncio
-    async def test_is_healthy_no_pool(self):
-        """Test health check without pool."""
-        service = StorageService()
-
-        result = await service.is_healthy()
-        assert result is False
-
-    @pytest.mark.asyncio
-    async def test_is_healthy_exception(self):
-        """Test health check with exception."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_conn.execute.side_effect = Exception("Query failed")
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        result = await service.is_healthy()
-        assert result is False
-
 
 class TestStorageServiceTables:
     """Test table creation and management."""
@@ -210,245 +145,8 @@ class TestStorageServiceTables:
             await service._create_table()
 
 
-class TestStorageServiceStatus:
-    """Test storage service status."""
-
-    @pytest.mark.asyncio
-    async def test_get_status_healthy(self):
-        """Test getting status when healthy."""
-        service = StorageService("test_host", 5433, "test_db")
-        mock_pool = Mock()
-        mock_pool.get_size.return_value = 5
-        service.pool = mock_pool
-
-        with patch.object(service, "is_healthy", return_value=True):
-            result = await service.get_status()
-
-            assert result["type"] == "postgresql"
-            assert result["healthy"] is True
-            assert result["host"] == "test_host"
-            assert result["port"] == 5433
-            assert result["database"] == "test_db"
-            assert result["pool_size"] == 5
-            assert result["pool_max_size"] == 20
-
-    @pytest.mark.asyncio
-    async def test_get_status_unhealthy(self):
-        """Test getting status when unhealthy."""
-        service = StorageService()
-
-        with patch.object(service, "is_healthy", return_value=False):
-            result = await service.get_status()
-
-            assert result["type"] == "postgresql"
-            assert result["healthy"] is False
-
-    @pytest.mark.asyncio
-    async def test_get_status_exception(self):
-        """Test getting status with exception."""
-        service = StorageService()
-
-        with patch.object(service, "is_healthy", side_effect=Exception("Status error")):
-            result = await service.get_status()
-
-            assert result["type"] == "postgresql"
-            assert result["healthy"] is False
-            assert "Status error" in result["error"]
-
-
 class TestClientMethods:
     """Test OAuth client methods."""
-
-    @pytest.mark.asyncio
-    async def test_get_client_by_name_and_redirect_uris_found(self):
-        """Test finding client by name and redirect URIs."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_result = {
-            "client_id": "client123",
-            "client_secret": "secret123",
-            "client_name": "Test Client",
-            "redirect_uris": '["http://localhost:3000"]',
-            "grant_types": '["authorization_code"]',
-            "response_types": '["code"]',
-            "scope": "read write",
-            "created_at": datetime.now(timezone.utc),
-        }
-        mock_conn.fetchrow.return_value = mock_result
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        result = await service.get_client_by_name_and_redirect_uris(
-            "Test Client", ["http://localhost:3000"]
-        )
-
-        assert result is not None
-        assert result["id"] == "client123"
-        assert result["name"] == "Test Client"
-        assert result["redirect_uris"] == ["http://localhost:3000"]
-
-    @pytest.mark.asyncio
-    async def test_get_client_by_name_and_redirect_uris_not_found(self):
-        """Test not finding client by name and redirect URIs."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_conn.fetchrow.return_value = None
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        result = await service.get_client_by_name_and_redirect_uris(
-            "Non-existent Client", ["http://localhost:3000"]
-        )
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_get_client_by_name_and_redirect_uris_no_pool(self):
-        """Test finding client without pool."""
-        service = StorageService()
-
-        result = await service.get_client_by_name_and_redirect_uris(
-            "Test Client", ["http://localhost:3000"]
-        )
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_get_client_by_name_and_redirect_uris_exception(self):
-        """Test finding client with exception."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_conn.fetchrow.side_effect = Exception("Query error")
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        result = await service.get_client_by_name_and_redirect_uris(
-            "Test Client", ["http://localhost:3000"]
-        )
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_store_client_success(self):
-        """Test successful client storage."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        client_data = {
-            "id": "client123",
-            "secret": "secret123",
-            "name": "Test Client",
-            "redirect_uris": ["http://localhost:3000"],
-            "grant_types": ["authorization_code"],
-            "response_types": ["code"],
-            "scope": "read write",
-        }
-
-        result = await service.store_client(client_data)
-
-        assert result is True
-        mock_conn.execute.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_store_client_no_pool(self):
-        """Test client storage without pool."""
-        service = StorageService()
-
-        client_data = {"id": "client123", "secret": "secret123"}
-        result = await service.store_client(client_data)
-
-        assert result is False
-
-    @pytest.mark.asyncio
-    async def test_store_client_exception(self):
-        """Test client storage with exception."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_conn.execute.side_effect = Exception("Insert error")
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        client_data = {"id": "client123", "secret": "secret123"}
-        result = await service.store_client(client_data)
-
-        assert result is False
 
     @pytest.mark.asyncio
     async def test_get_client_success(self):
@@ -561,88 +259,6 @@ class TestAuthorizationCodeMethods:
         mock_conn.execute.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_get_authorization_code_success(self):
-        """Test successful authorization code retrieval."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_result = {
-            "code": "code123",
-            "client_id": "client123",
-            "redirect_uri": "http://localhost:3000/callback",
-            "scope": "read",
-            "code_challenge": "challenge123",
-            "code_challenge_method": "S256",
-            "idp_token": '{"access_token": "token123"}',
-            "expires_at": datetime.now(timezone.utc),
-            "state": "state_123",
-        }
-        mock_conn.fetchrow.return_value = mock_result
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        result = await service.get_authorization_code("code123")
-
-        assert result is not None
-        assert result["client_id"] == "client123"
-        assert result["idp_token"]["access_token"] == "token123"
-
-    @pytest.mark.asyncio
-    async def test_get_authorization_code_no_idp_token(self):
-        """Test authorization code retrieval without an IdP token."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_result = {
-            "code": "code123",
-            "client_id": "client123",
-            "redirect_uri": "http://localhost:3000/callback",
-            "scope": "read",
-            "code_challenge": "challenge123",
-            "code_challenge_method": "S256",
-            "idp_token": None,
-            "expires_at": datetime.now(timezone.utc),
-            "state": "state_123",
-        }
-        mock_conn.fetchrow.return_value = mock_result
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        result = await service.get_authorization_code("code123")
-
-        assert result is not None
-        assert result["client_id"] == "client123"
-        assert result["idp_token"] is None
-
-    @pytest.mark.asyncio
     async def test_update_authorization_code_token_success(self):
         """Test successful authorization code token update."""
         service = StorageService()
@@ -672,137 +288,9 @@ class TestAuthorizationCodeMethods:
         assert result is True
         mock_conn.execute.assert_called_once()
 
-    @pytest.mark.asyncio
-    async def test_delete_authorization_code_success(self):
-        """Test successful authorization code deletion."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_conn.execute.return_value = "DELETE 1"
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        result = await service.delete_authorization_code("code123")
-
-        assert result is True
-        mock_conn.execute.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_delete_authorization_code_not_found(self):
-        """Test authorization code deletion when not found."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_conn.execute.return_value = "DELETE 0"
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        result = await service.delete_authorization_code("code123")
-
-        assert result is False
-
 
 class TestAccessTokenMethods:
     """Test access token methods."""
-
-    @pytest.mark.asyncio
-    async def test_store_access_token_success(self):
-        """Test successful access token storage."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        token_data = {
-            "client_id": "client123",
-            "scope": "read write",
-            "expires_at": time.time() + 3600,
-        }
-
-        result = await service.store_access_token("token123", token_data)
-
-        assert result is True
-        mock_conn.execute.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_get_access_token_success(self):
-        """Test successful access token retrieval."""
-        service = StorageService()
-        mock_conn = AsyncMock()
-        mock_result = {
-            "token": "token123",
-            "client_id": "client123",
-            "scope": "read write",
-            "token_type": "Bearer",
-            "expires_at": datetime.now(timezone.utc),
-        }
-        mock_conn.fetchrow.return_value = mock_result
-        mock_pool = AsyncMock()
-
-        class AsyncContextManagerMock:
-            def __init__(self, return_value):
-                self.return_value = return_value
-
-            async def __aenter__(self):
-                return self.return_value
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                return None
-
-        def acquire():
-            return AsyncContextManagerMock(mock_conn)
-
-        mock_pool.acquire = acquire
-        service.pool = mock_pool
-
-        result = await service.get_access_token("token123")
-
-        assert result is not None
-        assert result["client_id"] == "client123"
-        assert result["token_type"] == "Bearer"
 
     @pytest.mark.asyncio
     async def test_delete_access_token_success(self):
@@ -1020,7 +508,7 @@ class TestStorageServiceIntegrityAndPurge:
 
     @pytest.mark.asyncio
     async def test_register_client_success(self):
-        """INSERT ... ON CONFLICT DO UPDATE ... RETURNING yields the row."""
+        """INSERT ... ON CONFLICT DO NOTHING ... RETURNING yields the row."""
         service, mock_conn = self._service_with_pool()
         mock_conn.fetchrow.return_value = {
             "client_id": "client123",
@@ -1048,71 +536,80 @@ class TestStorageServiceIntegrityAndPurge:
         assert result is not None
         assert result["id"] == "client123"
         assert result["redirect_uris"] == ["http://localhost:3000/callback"]
-        # One statement: insert-or-rotate, no separate check-then-insert.
         assert mock_conn.fetchrow.call_count == 1
         sql = mock_conn.fetchrow.call_args[0][0]
         assert "ON CONFLICT" in sql
-        assert "DO UPDATE" in sql
+        assert "DO NOTHING" in sql
         assert "RETURNING" in sql
 
     @pytest.mark.asyncio
-    async def test_register_client_conflict_rotates_existing_row(self):
-        """Re-registering the same name + redirect URIs rotates that row's secret.
-
-        The UPSERT resolves a name/redirect-URI collision in one round
-        trip (no check-then-insert race, no separate re-fetch): the
-        existing client_id is kept but client_secret is overwritten with
-        the newly generated one.
-        """
-        service, mock_conn = self._service_with_pool()
-        updated_row = {
-            "client_id": "existing123",
-            "client_secret": "new-hashed-secret",
-            "client_name": "Test Client",
-            "redirect_uris": '["http://localhost:3000/callback"]',
-            "grant_types": '["authorization_code"]',
-            "response_types": '["code"]',
-            "scope": "read",
-            "created_at": datetime.now(timezone.utc),
-        }
-        mock_conn.fetchrow.return_value = updated_row
-
-        result = await service.register_client(
-            {
-                "id": "new123",
-                "secret": "new-hashed-secret",
-                "name": "Test Client",
-                "redirect_uris": ["http://localhost:3000/callback"],
-                "grant_types": ["authorization_code"],
-                "response_types": ["code"],
-                "scope": "read",
-            }
-        )
-
-        assert result is not None
-        assert result["id"] == "existing123"
-        assert result["secret"] == "new-hashed-secret"
-        assert mock_conn.fetchrow.call_count == 1
-
-    @pytest.mark.asyncio
-    async def test_register_client_returns_none_when_row_missing(self):
-        """If the upsert statement itself yields no row, report failure."""
+    async def test_register_client_conflict_raises_value_error(self):
+        """Re-registering an existing name + redirect URIs raises ValueError."""
         service, mock_conn = self._service_with_pool()
         mock_conn.fetchrow.return_value = None
 
-        result = await service.register_client(
+        with pytest.raises(ValueError, match="already registered"):
+            await service.register_client(
+                {
+                    "id": "client123",
+                    "secret": "secret",
+                    "name": "Test Client",
+                    "redirect_uris": ["http://localhost:3000/callback"],
+                    "grant_types": ["authorization_code"],
+                    "response_types": ["code"],
+                    "scope": "read",
+                }
+            )
+
+    @pytest.mark.asyncio
+    async def test_rotate_refresh_token_atomic_success(self):
+        """Atomic rotation deletes old_token then inserts new_token in a tx."""
+        service, mock_conn = self._service_with_pool()
+        mock_conn.transaction = lambda: _ContextManagerMock(None)
+        mock_conn.execute.side_effect = ["DELETE 1", "INSERT 0 1"]
+
+        result = await service.rotate_refresh_token(
+            "old_tok",
+            "new_tok",
             {
-                "id": "client123",
-                "secret": "secret",
-                "name": "Test Client",
-                "redirect_uris": ["http://localhost:3000/callback"],
-                "grant_types": ["authorization_code"],
-                "response_types": ["code"],
+                "client_id": "client123",
                 "scope": "read",
-            }
+                "expires_at": time.time() + 3600,
+                "idp_refresh_token": "new_tok",
+            },
         )
 
-        assert result is None
+        assert result is True
+        assert mock_conn.execute.call_count == 2
+        assert (
+            "DELETE FROM oauth_refresh_tokens"
+            in mock_conn.execute.call_args_list[0][0][0]
+        )
+        assert (
+            "INSERT INTO oauth_refresh_tokens"
+            in mock_conn.execute.call_args_list[1][0][0]
+        )
+
+    @pytest.mark.asyncio
+    async def test_rotate_refresh_token_already_consumed_does_not_insert(self):
+        """If old_token is already gone, new_token is never inserted."""
+        service, mock_conn = self._service_with_pool()
+        mock_conn.transaction = lambda: _ContextManagerMock(None)
+        mock_conn.execute.return_value = "DELETE 0"
+
+        result = await service.rotate_refresh_token(
+            "old_tok",
+            "new_tok",
+            {
+                "client_id": "client123",
+                "scope": "read",
+                "expires_at": time.time() + 3600,
+                "idp_refresh_token": "new_tok",
+            },
+        )
+
+        assert result is False
+        assert mock_conn.execute.call_count == 1
 
     @pytest.mark.asyncio
     async def test_store_refresh_token_upserts_and_links_idp_token(self):
@@ -1232,7 +729,9 @@ class TestStorageServiceIntegrityAndPurge:
         joined = "\n".join(executed)
         assert "RENAME COLUMN snowflake_token TO idp_token" in joined
         assert "RENAME COLUMN snowflake_refresh_token" in joined
-        assert "ADD COLUMN idp_refresh_token VARCHAR(255)" in joined
+        assert "ADD COLUMN idp_refresh_token TEXT" in joined
+        assert "ALTER COLUMN token TYPE TEXT" in joined
+        assert "ALTER COLUMN idp_refresh_token TYPE TEXT" in joined
         assert (
             "DROP CONSTRAINT IF EXISTS oauth_refresh_tokens_access_token_fkey" in joined
         )
@@ -1315,11 +814,24 @@ class TestStorageServiceIntegration:
             "scope": "read write",
         }
 
-        # Store client
-        result = await service.store_client(client_data)
-        assert result is True
+        # Register client
+        mock_conn.fetchrow.side_effect = None
+        mock_conn.fetchrow.return_value = {
+            "client_id": "client123",
+            "client_secret": "secret123",
+            "client_name": "Test Client",
+            "redirect_uris": '["http://localhost:3000"]',
+            "grant_types": '["authorization_code"]',
+            "response_types": '["code"]',
+            "scope": "read write",
+            "created_at": datetime.now(timezone.utc),
+        }
+        registered = await service.register_client(client_data)
+        assert registered is not None
+        assert registered["id"] == "client123"
 
         # Get client
+        mock_conn.fetchrow.side_effect = mock_fetchrow_side_effect
         client = await service.get_client("client123")
         assert client is not None
         assert client["id"] == "client123"
@@ -1339,14 +851,10 @@ class TestStorageServiceIntegration:
         result = await service.store_authorization_code("code123", code_data)
         assert result is True
 
-        # Get authorization code
-        code = await service.get_authorization_code("code123")
+        # Consume authorization code atomically
+        code = await service.consume_authorization_code("code123")
         assert code is not None
         assert code["client_id"] == "client123"
-
-        # Delete authorization code
-        result = await service.delete_authorization_code("code123")
-        assert result is True
 
 
 class TestStorageServiceNoPoolAndErrorHandling:
@@ -1385,19 +893,6 @@ class TestStorageServiceNoPoolAndErrorHandling:
         assert await service.store_authorization_code("code123", {}) is False
 
     @pytest.mark.asyncio
-    async def test_get_authorization_code_no_pool(self):
-        service = StorageService()
-        service.pool = None
-        assert await service.get_authorization_code("code123") is None
-
-    @pytest.mark.asyncio
-    async def test_get_authorization_code_pool_error(self):
-        service = StorageService()
-        service.pool = Mock()
-        service.pool.acquire = Mock(side_effect=RuntimeError("db error"))
-        assert await service.get_authorization_code("code123") is None
-
-    @pytest.mark.asyncio
     async def test_update_authorization_code_token_no_pool(self):
         service = StorageService()
         service.pool = None
@@ -1409,45 +904,6 @@ class TestStorageServiceNoPoolAndErrorHandling:
         service.pool = Mock()
         service.pool.acquire = Mock(side_effect=RuntimeError("db error"))
         assert await service.update_authorization_code_token("code123", {}) is False
-
-    @pytest.mark.asyncio
-    async def test_delete_authorization_code_no_pool(self):
-        service = StorageService()
-        service.pool = None
-        assert await service.delete_authorization_code("code123") is False
-
-    @pytest.mark.asyncio
-    async def test_delete_authorization_code_pool_error(self):
-        service = StorageService()
-        service.pool = Mock()
-        service.pool.acquire = Mock(side_effect=RuntimeError("db error"))
-        assert await service.delete_authorization_code("code123") is False
-
-    @pytest.mark.asyncio
-    async def test_store_access_token_no_pool(self):
-        service = StorageService()
-        service.pool = None
-        assert await service.store_access_token("token123", {}) is False
-
-    @pytest.mark.asyncio
-    async def test_store_access_token_pool_error(self):
-        service = StorageService()
-        service.pool = Mock()
-        service.pool.acquire = Mock(side_effect=RuntimeError("db error"))
-        assert await service.store_access_token("token123", {}) is False
-
-    @pytest.mark.asyncio
-    async def test_get_access_token_no_pool(self):
-        service = StorageService()
-        service.pool = None
-        assert await service.get_access_token("token123") is None
-
-    @pytest.mark.asyncio
-    async def test_get_access_token_pool_error(self):
-        service = StorageService()
-        service.pool = Mock()
-        service.pool.acquire = Mock(side_effect=RuntimeError("db error"))
-        assert await service.get_access_token("token123") is None
 
     @pytest.mark.asyncio
     async def test_delete_access_token_no_pool(self):
@@ -1573,26 +1029,6 @@ class TestStorageTimezoneAndDSN:
         stored = args[
             7
         ]  # (sql, code, client_id, redirect_uri, scope, challenge, method, expires_at, state)
-        assert isinstance(stored, datetime)
-        assert stored.tzinfo is not None
-        assert stored.utcoffset() == timedelta(0)
-        assert stored.timestamp() == pytest.approx(expires_at)
-
-    @pytest.mark.asyncio
-    async def test_store_access_token_stores_utc_aware_datetime(self):
-        """Access token expires_at must be tz-aware UTC."""
-        service, mock_conn = self._service_with_pool()
-        expires_at = time.time() + 3600
-
-        assert (
-            await service.store_access_token(
-                "token123", {"client_id": "c1", "expires_at": expires_at}
-            )
-            is True
-        )
-
-        args = mock_conn.execute.call_args[0]
-        stored = args[4]  # (sql, token, client_id, scope, expires_at)
         assert isinstance(stored, datetime)
         assert stored.tzinfo is not None
         assert stored.utcoffset() == timedelta(0)

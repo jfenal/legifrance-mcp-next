@@ -3,8 +3,8 @@ revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version == '3.14.*' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform != 'win32'",
@@ -1063,7 +1063,7 @@ requires-dist = [
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "pydantic-settings", specifier = "==2.16.4" },
     { name = "pydocstyle", marker = "extra == 'dev'", specifier = "==6.3.0" },
-    { name = "pylegifrance", git = "https://github.com/jfenal/pylegifrance?rev=direct-piste-integration" },
+    { name = "pylegifrance", git = "https://github.com/jfenal/pylegifrance?rev=06cb5913b739407bfb1a40ba886ff9c331227e4f" },
     { name = "pytest", marker = "extra == 'dev'", specifier = "==9.2.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = "==1.5.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = "==7.1.0" },
@@ -1466,7 +1466,7 @@ crypto = [
 [[package]]
 name = "pylegifrance"
 version = "1.7.2"
-source = { git = "https://github.com/jfenal/pylegifrance?rev=direct-piste-integration#06cb5913b739407bfb1a40ba886ff9c331227e4f" }
+source = { git = "https://github.com/jfenal/pylegifrance?rev=06cb5913b739407bfb1a40ba886ff9c331227e4f#06cb5913b739407bfb1a40ba886ff9c331227e4f" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "dotenv" },

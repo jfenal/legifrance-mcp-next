@@ -37,39 +37,59 @@ FEEDBACK_LOG_PATH = LOG_DIR / "tool-discovery-feedback.jsonl"
 # latter -- >20 chars -- got mangled to [redacted-id] by the long-token
 # rule whenever feedback mentioned it).
 _KNOWN_TOOL_NAMES = TOOL_NAMES
+_KNOWN_FRICTION_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "tool_returned_empty",
+        "param_shape_confusion",
+        "index_mapping_error",
+        "missing_capability",
+        "api_error",
+        "other",
+    }
+)
+_KNOWN_DIFFICULTIES: frozenset[str] = frozenset({"easy", "moderate", "hard"})
+_PRESERVED_FEEDBACK_TOKENS: frozenset[str] = (
+    _KNOWN_TOOL_NAMES | _KNOWN_FRICTION_CATEGORIES | _KNOWN_DIFFICULTIES
+)
 
 JsonDict = Dict[str, Any]
 
 
 def sanitize_for_submission(entry: JsonDict) -> tuple[JsonDict, bool]:
-    """Redact free-text fields (`action_sequence`, `outcome`) in a copy of `entry`.
+    """Redact all caller-supplied free-text fields in a copy of `entry`.
 
     Returns the sanitized copy (with a `redacted` flag set on it) and a
     plain bool of the same flag for convenience at call sites. Never
-    mutates the input. Only `action_sequence` and `outcome` carry free
-    text that could embed an ID, email, or path -- every other field is
-    a structured enum/list value. Real tool names (`_KNOWN_TOOL_NAMES`)
-    are preserved so a report like "called rechercher_jurisprudence_judilibre
-    with wrong page_size" isn't mangled into an unreadable [redacted-id].
+    mutates the input. Real tool names and documented enum values
+    (`_PRESERVED_FEEDBACK_TOKENS`) are preserved so legitimate reports
+    like "param_shape_confusion" or "rechercher_jurisprudence_judilibre"
+    aren't mangled into unreadable [redacted-id] markers.
     """
     sanitized = dict(entry)
     redacted = False
 
-    action_sequence = cast(List[str], sanitized.get("action_sequence", []))
-    clean_actions: List[str] = []
-    for action in action_sequence:
-        clean = redact(action, preserve=_KNOWN_TOOL_NAMES)
-        if clean != action:
-            redacted = True
-        clean_actions.append(cast(str, clean))
-    sanitized["action_sequence"] = clean_actions
+    for list_field in (
+        "action_sequence",
+        "fond_types",
+        "tools_used",
+        "wrong_tools",
+    ):
+        if list_field in sanitized:
+            clean_items: List[str] = []
+            for item in cast(List[str], sanitized[list_field]):
+                clean = redact(item, preserve=_PRESERVED_FEEDBACK_TOKENS)
+                if clean != item:
+                    redacted = True
+                clean_items.append(cast(str, clean))
+            sanitized[list_field] = clean_items
 
-    outcome = cast(Optional[str], sanitized.get("outcome"))
-    if outcome is not None:
-        clean_outcome = redact(outcome, preserve=_KNOWN_TOOL_NAMES)
-        if clean_outcome != outcome:
-            redacted = True
-        sanitized["outcome"] = clean_outcome
+    for str_field in ("outcome", "difficulty", "friction_category"):
+        value = cast(Optional[str], sanitized.get(str_field))
+        if value is not None:
+            clean_value = redact(value, preserve=_PRESERVED_FEEDBACK_TOKENS)
+            if clean_value != value:
+                redacted = True
+            sanitized[str_field] = clean_value
 
     sanitized["redacted"] = redacted
     return sanitized, redacted
@@ -78,8 +98,8 @@ def sanitize_for_submission(entry: JsonDict) -> tuple[JsonDict, bool]:
 def _write_local_log(entry: JsonDict) -> None:
     """Append `entry` to the stable local feedback log, creating the dir if needed."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    with FEEDBACK_LOG_PATH.open("a") as f:
-        f.write(json.dumps(entry) + "\n")
+    with FEEDBACK_LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 async def legifrance_feedback(
@@ -149,25 +169,29 @@ async def legifrance_feedback(
         sanitized_entry, redacted = sanitize_for_submission(entry)
         _write_local_log(sanitized_entry)
 
+        safe_fond_types = cast(List[str], sanitized_entry["fond_types"])
+        safe_tools_used = cast(List[str], sanitized_entry["tools_used"])
+        safe_difficulty = cast(str, sanitized_entry["difficulty"])
+        safe_friction = cast(Optional[str], sanitized_entry.get("friction_category"))
+        safe_wrong_tools = cast(Optional[List[str]], sanitized_entry.get("wrong_tools"))
+
         logger.info(
             "discovery_feedback",
-            difficulty=difficulty,
-            friction_category=friction_category,
+            difficulty=safe_difficulty,
+            friction_category=safe_friction,
         )
 
-        fond_types_label = ", ".join(fond_types) if fond_types else "fond non précisé"
-        title = (
-            f"MCP friction: {friction_category or 'unspecified'} ({fond_types_label})"
+        fond_types_label = (
+            ", ".join(safe_fond_types) if safe_fond_types else "fond non précisé"
         )
+        title = f"MCP friction: {safe_friction or 'unspecified'} ({fond_types_label})"
 
         body_lines = [
-            f"**Difficulty:** {difficulty}",
-            f"**Tools used:** {', '.join(tools_used)}",
+            f"**Difficulty:** {safe_difficulty}",
+            f"**Tools used:** {', '.join(safe_tools_used)}",
         ]
-        if tools_tried_but_wrong:
-            body_lines.append(
-                f"**Tried but wrong:** {', '.join(tools_tried_but_wrong)}"
-            )
+        if safe_wrong_tools:
+            body_lines.append(f"**Tried but wrong:** {', '.join(safe_wrong_tools)}")
         body_lines.append("**Action sequence:**")
         body_lines.extend(
             f"- {step}" for step in cast(List[str], sanitized_entry["action_sequence"])

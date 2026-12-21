@@ -54,7 +54,7 @@ async def token_endpoint(request: Request) -> Dict[str, Any]:
     """Handle token endpoint requests.
 
     Exchanges authorization codes for access tokens.
-    Supports authorization_code, refresh_token, and client_credentials grant types.
+    Supports authorization_code and refresh_token grant types.
     """
     if get_oauth_service is None:
         raise RuntimeError("OAuth service not initialized")

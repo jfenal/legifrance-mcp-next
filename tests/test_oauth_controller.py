@@ -690,9 +690,13 @@ class TestOAuthControllerHandleToken:
         )
 
     @pytest.mark.asyncio
-    async def test_handle_token_client_credentials_validation_error(self):
-        """Test token endpoint with an invalid client_credentials request payload."""
-        form_data = {"grant_type": "client_credentials", "scope": 123}  # wrong type
+    async def test_handle_token_client_credentials_unsupported(self):
+        """Test token endpoint rejects client_credentials as unsupported_grant_type."""
+        form_data = {
+            "grant_type": "client_credentials",
+            "client_id": "test_client",
+            "client_secret": "test_secret",
+        }
 
         mock_request = AsyncMock()
         mock_request.headers = {"content-type": "application/x-www-form-urlencoded"}
@@ -706,10 +710,7 @@ class TestOAuthControllerHandleToken:
             await controller.handle_token(mock_request, oauth_service)
 
         assert exc_info.value.status_code == 400
-        assert (
-            "Invalid client_credentials request"
-            in _detail(exc_info.value)["error_description"]
-        )
+        assert _detail(exc_info.value)["error"] == "unsupported_grant_type"
 
     @pytest.mark.asyncio
     async def test_handle_token_unexpected_error_returns_server_error(self):
@@ -876,8 +877,8 @@ class TestOAuthControllerHandleToken:
 
     @patch("legifrance_mcp.src.oauth.controller.settings")
     @pytest.mark.asyncio
-    async def test_handle_token_client_credentials_grant(self, mock_settings):
-        """Test token endpoint with client_credentials grant type via handle_token."""
+    async def test_handle_token_client_credentials_grant_rejected(self, mock_settings):
+        """Test client_credentials grant type is rejected instead of returning a placeholder."""
         mock_settings.COMPATIBLE_WITH_CURSOR = False
 
         form_data = {
@@ -893,12 +894,12 @@ class TestOAuthControllerHandleToken:
         mock_request.body = AsyncMock(return_value=b"")
 
         oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_client = AsyncMock(return_value={"id": "test_client"})
 
-        result = await controller.handle_token(mock_request, oauth_service)
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_token(mock_request, oauth_service)
 
-        assert result["access_token"] == "client_credentials_access_token_placeholder"
-        assert result["token_type"] == "Bearer"
+        assert exc_info.value.status_code == 400
+        assert _detail(exc_info.value)["error"] == "unsupported_grant_type"
 
 
 class TestOAuthControllerHandleRegister:
@@ -945,6 +946,30 @@ class TestOAuthControllerHandleRegister:
         # Convert Pydantic model to dict for comparison
         result_dict = result.model_dump() if hasattr(result, "model_dump") else result
         assert result_dict == client_response
+
+    @pytest.mark.asyncio
+    async def test_handle_register_duplicate_returns_409(self):
+        """Re-registering an existing client returns 409 Conflict instead of rotating its secret."""
+        registration_data = {
+            "client_name": "Existing Client",
+            "redirect_uris": ["http://localhost:3000/callback"],
+        }
+
+        mock_request = Mock()
+        mock_request.json = AsyncMock(return_value=registration_data)
+
+        oauth_service = AsyncMock(spec=OAuthService)
+        oauth_service.register_client = AsyncMock(
+            side_effect=ValueError(
+                "Client 'Existing Client' is already registered with these redirect URIs"
+            )
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await controller.handle_register(mock_request, oauth_service)
+
+        assert exc_info.value.status_code == 409
+        assert "already registered" in _detail(exc_info.value)["error_description"]
 
     @pytest.mark.asyncio
     async def test_handle_register_minimal_data(self):
@@ -1877,17 +1902,17 @@ class TestAuthorizationCodeGrantEdgeCases:
         ) as mock_verify:
             mock_verify.return_value = True
 
-            result = await controller.handle_authorization_code_grant(
-                token_request, oauth_service
+            with pytest.raises(HTTPException) as exc_info:
+                await controller.handle_authorization_code_grant(
+                    token_request, oauth_service
+                )
+
+            assert exc_info.value.status_code == 400
+            assert _detail(exc_info.value)["error"] == "invalid_grant"
+            assert (
+                "no identity provider access token"
+                in _detail(exc_info.value)["error_description"]
             )
-
-            assert result["access_token"] == "oauth_access_token_placeholder"
-            assert result["token_type"] == "Bearer"
-            assert result["expires_in"] == 3600
-            assert result["scope"] == "read"
-            assert "refresh_token" not in result
-
-            # No IdP refresh token to persist.
             oauth_service.consume_authorization_code.assert_called_once_with(
                 "valid_code"
             )
@@ -2198,124 +2223,6 @@ class TestRefreshTokenGrantEdgeCases:
         assert "already used" in _detail(exc_info.value)["error_description"]
 
 
-class TestClientCredentialsGrantEdgeCases:
-    """Test handle_client_credentials_grant_pydantic edge cases."""
-
-    @patch("legifrance_mcp.src.oauth.controller.settings")
-    @pytest.mark.asyncio
-    async def test_invalid_client_credentials(self, mock_settings):
-        """Test client credentials grant with invalid credentials."""
-        mock_settings.COMPATIBLE_WITH_CURSOR = False
-
-        from legifrance_mcp.src.oauth.models import (
-            ClientCredentialsTokenRequest,
-        )
-
-        token_request = ClientCredentialsTokenRequest(
-            grant_type="client_credentials",
-            client_id="invalid_client",
-            client_secret="invalid_secret",
-            scope=None,
-        )
-
-        oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_client.return_value = None
-
-        with pytest.raises(HTTPException) as exc_info:
-            await controller.handle_client_credentials_grant_pydantic(
-                token_request, oauth_service
-            )
-
-        assert exc_info.value.status_code == 400
-        assert _detail(exc_info.value)["error"] == "invalid_client"
-        assert (
-            "Invalid client credentials" in _detail(exc_info.value)["error_description"]
-        )
-        oauth_service.validate_client.assert_called_once_with(
-            "invalid_client", "invalid_secret"
-        )
-
-    @patch("legifrance_mcp.src.oauth.controller.settings")
-    @pytest.mark.asyncio
-    async def test_missing_client_id(self, mock_settings):
-        """Test client credentials grant with client_id explicitly None."""
-        mock_settings.COMPATIBLE_WITH_CURSOR = False
-
-        from legifrance_mcp.src.oauth.models import (
-            ClientCredentialsTokenRequest,
-        )
-
-        token_request = ClientCredentialsTokenRequest(
-            grant_type="client_credentials",
-            client_id=None,
-            client_secret=None,
-            scope=None,
-        )
-
-        oauth_service = AsyncMock(spec=OAuthService)
-
-        with pytest.raises(HTTPException) as exc_info:
-            await controller.handle_client_credentials_grant_pydantic(
-                token_request, oauth_service
-            )
-
-        assert exc_info.value.status_code == 400
-        assert _detail(exc_info.value)["error"] == "invalid_client"
-        assert "Client ID is required" in _detail(exc_info.value)["error_description"]
-
-    @pytest.mark.asyncio
-    async def test_successful_client_credentials_grant(self):
-        """Test successful client credentials grant."""
-        from legifrance_mcp.src.oauth.models import (
-            ClientCredentialsTokenRequest,
-        )
-
-        token_request = ClientCredentialsTokenRequest(
-            grant_type="client_credentials",
-            client_id="test_client",
-            client_secret="test_secret",
-            scope="admin",
-        )
-
-        oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_client.return_value = {"id": "test_client"}
-
-        result = await controller.handle_client_credentials_grant_pydantic(
-            token_request, oauth_service
-        )
-
-        assert result["access_token"] == "client_credentials_access_token_placeholder"
-        assert result["token_type"] == "Bearer"
-        assert result["expires_in"] == 3600
-        assert result["scope"] == "admin"
-
-    @pytest.mark.asyncio
-    async def test_successful_client_credentials_grant_default_scope(self):
-        """Test successful client credentials grant with default scope."""
-        from legifrance_mcp.src.oauth.models import (
-            ClientCredentialsTokenRequest,
-        )
-
-        token_request = ClientCredentialsTokenRequest(
-            grant_type="client_credentials",
-            client_id="test_client",
-            client_secret="test_secret",
-            scope=None,
-        )
-
-        oauth_service = AsyncMock(spec=OAuthService)
-        oauth_service.validate_client.return_value = {"id": "test_client"}
-
-        result = await controller.handle_client_credentials_grant_pydantic(
-            token_request, oauth_service
-        )
-
-        assert result["access_token"] == "client_credentials_access_token_placeholder"
-        assert result["token_type"] == "Bearer"
-        assert result["expires_in"] == 3600
-        assert result["scope"] == "client"
-
-
 class TestCursorCompatibilityMode:
     """COMPATIBLE_WITH_CURSOR=True disables client authentication.
 
@@ -2349,6 +2256,7 @@ class TestCursorCompatibilityMode:
             "redirect_uri": "http://localhost:3000/callback",
             "code_challenge": "test_challenge",
             "scope": "read",
+            "idp_token": {"access_token": "real_idp_token"},
         }
 
         with patch(
@@ -2358,7 +2266,7 @@ class TestCursorCompatibilityMode:
                 token_request, oauth_service
             )
 
-        assert result["access_token"] == "oauth_access_token_placeholder"
+        assert result["access_token"] == "real_idp_token"
         oauth_service.validate_client.assert_not_called()
         mock_verify.assert_not_called()
 
@@ -2441,32 +2349,6 @@ class TestCursorCompatibilityMode:
             )
 
         assert result["access_token"] == "new_access_token"
-        oauth_service.validate_client.assert_not_called()
-
-    @patch("legifrance_mcp.src.oauth.controller.settings")
-    @pytest.mark.asyncio
-    async def test_cursor_mode_skips_client_validation_client_credentials(
-        self, mock_settings
-    ):
-        """Client credentials grant: no client validation."""
-        mock_settings.COMPATIBLE_WITH_CURSOR = True
-
-        from legifrance_mcp.src.oauth.models import ClientCredentialsTokenRequest
-
-        token_request = ClientCredentialsTokenRequest(
-            grant_type="client_credentials",
-            client_id=None,
-            client_secret=None,
-            scope=None,
-        )
-
-        oauth_service = AsyncMock(spec=OAuthService)
-
-        result = await controller.handle_client_credentials_grant_pydantic(
-            token_request, oauth_service
-        )
-
-        assert result["access_token"] == "client_credentials_access_token_placeholder"
         oauth_service.validate_client.assert_not_called()
 
     def test_cursor_mode_makes_client_id_optional(self):

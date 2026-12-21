@@ -42,7 +42,7 @@ services:
         condition: service_healthy
     restart: always
     healthcheck:
-      test: [ "CMD", "curl", "-f", "-k", "http://0.0.0.0:5001/health"]
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:5001/health"]
       interval: 5s
       timeout: 5s
       retries: 5

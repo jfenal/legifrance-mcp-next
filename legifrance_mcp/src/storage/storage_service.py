@@ -91,20 +91,6 @@ class StorageService:
             self.pool = None
             logger.info("Storage service disconnected from PostgreSQL")
 
-    async def is_healthy(self) -> bool:
-        """Check if PostgreSQL is healthy."""
-        try:
-            if not self.pool:
-                return False
-
-            async with self.pool.acquire() as conn:
-                await conn.execute("SELECT 1")
-            return True
-
-        except Exception as e:
-            logger.warning(f"PostgreSQL health check failed: {e}")
-            return False
-
     async def _create_table(self) -> None:
         """Create OAuth-specific tables."""
         if not self.pool:
@@ -150,7 +136,7 @@ class StorageService:
             # Access Tokens table
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS oauth_access_tokens (
-                    token VARCHAR(255) PRIMARY KEY,
+                    token TEXT PRIMARY KEY,
                     client_id VARCHAR(255) NOT NULL,
                     scope VARCHAR(255),
                     token_type VARCHAR(50) DEFAULT 'Bearer',
@@ -164,9 +150,9 @@ class StorageService:
             # Refresh Tokens table
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
-                    token VARCHAR(255) PRIMARY KEY,
+                    token TEXT PRIMARY KEY,
                     client_id VARCHAR(255) NOT NULL,
-                    access_token VARCHAR(255),
+                    access_token TEXT,
                     scope VARCHAR(255),
                     expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -227,16 +213,25 @@ class StorageService:
                         ALTER TABLE oauth_refresh_tokens
                             RENAME COLUMN snowflake_refresh_token
                             TO idp_refresh_token;
-                    ELSIF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_name = 'oauth_refresh_tokens'
-                          AND column_name = 'idp_refresh_token'
-                    ) THEN
+                    ELSE
                         ALTER TABLE oauth_refresh_tokens
-                            ADD COLUMN idp_refresh_token VARCHAR(255);
+                            ADD COLUMN idp_refresh_token TEXT;
                     END IF;
                 END
                 $$;
+                """
+            )
+
+            # Real IdP tokens (JWTs or long opaque strings) routinely exceed
+            # 255 characters; widen existing VARCHAR(255) columns to TEXT.
+            await conn.execute(
+                """
+                ALTER TABLE oauth_access_tokens
+                    ALTER COLUMN token TYPE TEXT;
+                ALTER TABLE oauth_refresh_tokens
+                    ALTER COLUMN token TYPE TEXT,
+                    ALTER COLUMN access_token TYPE TEXT,
+                    ALTER COLUMN idp_refresh_token TYPE TEXT;
                 """
             )
 
@@ -252,29 +247,6 @@ class StorageService:
 
             logger.info("OAuth database tables created successfully")
 
-    async def get_status(self) -> Dict[str, Any]:
-        """Get storage service status."""
-        try:
-            is_healthy = await self.is_healthy()
-
-            status = {
-                "type": "postgresql",
-                "healthy": is_healthy,
-                "host": self.host,
-                "port": self.port,
-                "database": self.database,
-            }
-
-            if is_healthy and self.pool:
-                status["pool_size"] = self.pool.get_size()
-                status["pool_max_size"] = self.max_connections
-
-            return status
-
-        except Exception as e:
-            logger.error(f"Failed to get storage status: {e}")
-            return {"type": "postgresql", "healthy": False, "error": str(e)}
-
     @staticmethod
     def _canonical_uris(redirect_uris: List[str]) -> str:
         """Serialize redirect URIs deterministically.
@@ -285,86 +257,15 @@ class StorageService:
         """
         return json.dumps(sorted(redirect_uris))
 
-    async def get_client_by_name_and_redirect_uris(
-        self, client_name: str, redirect_uris: List[str]
-    ) -> Optional[Dict[str, Any]]:
-        """Find an existing client by name and redirect URIs."""
-        try:
-            if not self.pool:
-                return None
-
-            async with self.pool.acquire() as conn:
-                result = await conn.fetchrow(
-                    """
-                    SELECT client_id, client_secret, client_name, redirect_uris,
-                           grant_types, response_types, scope, created_at
-                    FROM oauth_clients
-                    WHERE client_name = $1 AND redirect_uris = $2
-                """,
-                    client_name,
-                    self._canonical_uris(redirect_uris),
-                )
-
-                if result:
-                    return {
-                        "id": result["client_id"],
-                        "secret": result["client_secret"],
-                        "name": result["client_name"],
-                        "redirect_uris": json.loads(result["redirect_uris"]),
-                        "grant_types": json.loads(result["grant_types"]),
-                        "response_types": json.loads(result["response_types"]),
-                        "scope": result["scope"],
-                        "created_at": result["created_at"].timestamp(),
-                    }
-                return None
-
-        except Exception as e:
-            logger.error(f"Failed to get client by name and redirect URIs: {e}")
-            return None
-
-    async def store_client(self, client_data: Dict[str, Any]) -> bool:
-        """Store a new OAuth client."""
-        try:
-            if not self.pool:
-                return False
-
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO oauth_clients
-                    (client_id, client_secret, client_name, redirect_uris, grant_types, response_types, scope)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7)
-                """,
-                    client_data["id"],
-                    client_data["secret"],
-                    client_data["name"],
-                    json.dumps(client_data["redirect_uris"]),
-                    json.dumps(client_data["grant_types"]),
-                    json.dumps(client_data["response_types"]),
-                    client_data["scope"],
-                )
-
-                logger.info(f"Storing client: {client_data['id']}")
-                return True
-
-        except Exception as e:
-            logger.error(f"Failed to store client: {e}")
-            return False
-
     async def register_client(
         self, client_data: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
-        """Register a client atomically.
+        """Register a new client atomically without mutating existing ones.
 
-        Upsert in a single statement: a repeat registration of the same
-        client name + redirect URIs hits the UNIQUE constraint and rotates
-        the existing row's secret (and grant/response types/scope) instead
-        of either failing or re-disclosing a previously issued secret --
-        ``client_secret`` is stored hashed (see
-        :func:`legifrance_mcp.src.oauth.service.hash_client_secret`), so a
-        plaintext secret can only ever be handed back once, at the moment
-        it is generated. The existing ``client_id`` is preserved. Returns
-        the stored client row, or None on failure.
+        Uses ``ON CONFLICT ... DO NOTHING`` so an unauthenticated caller
+        cannot rotate or hijack an existing client's secret by re-registering
+        the same ``client_name`` + ``redirect_uris``. Raises ``ValueError``
+        when the client already exists; returns ``None`` on storage errors.
         """
         try:
             if not self.pool:
@@ -378,11 +279,7 @@ class StorageService:
                     INSERT INTO oauth_clients
                     (client_id, client_secret, client_name, redirect_uris, grant_types, response_types, scope)
                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                    ON CONFLICT (client_name, redirect_uris) DO UPDATE SET
-                        client_secret = EXCLUDED.client_secret,
-                        grant_types = EXCLUDED.grant_types,
-                        response_types = EXCLUDED.response_types,
-                        scope = EXCLUDED.scope
+                    ON CONFLICT (client_name, redirect_uris) DO NOTHING
                     RETURNING client_id, client_secret, client_name, redirect_uris,
                               grant_types, response_types, scope, created_at
                 """,
@@ -396,7 +293,10 @@ class StorageService:
                 )
 
                 if row is None:
-                    return None
+                    raise ValueError(
+                        f"Client '{client_data['name']}' is already registered "
+                        "with these redirect URIs"
+                    )
 
                 return {
                     "id": row["client_id"],
@@ -409,6 +309,8 @@ class StorageService:
                     "created_at": row["created_at"].timestamp(),
                 }
 
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"Failed to register client: {e}")
             return None
@@ -476,42 +378,6 @@ class StorageService:
         except Exception as e:
             logger.error(f"Failed to store authorization code: {e}")
             return False
-
-    async def get_authorization_code(self, code: str) -> Optional[Dict[str, Any]]:
-        """Get authorization code data."""
-        try:
-            if not self.pool:
-                return None
-
-            async with self.pool.acquire() as conn:
-                result = await conn.fetchrow(
-                    """
-                    SELECT code, client_id, redirect_uri, scope, code_challenge,
-                           code_challenge_method, idp_token, expires_at, state
-                    FROM oauth_authorization_codes
-                    WHERE code = $1
-                """,
-                    code,
-                )
-
-                if result:
-                    return {
-                        "client_id": result["client_id"],
-                        "redirect_uri": result["redirect_uri"],
-                        "scope": result["scope"],
-                        "code_challenge": result["code_challenge"],
-                        "code_challenge_method": result["code_challenge_method"],
-                        "idp_token": json.loads(result["idp_token"])
-                        if result["idp_token"]
-                        else None,
-                        "expires_at": result["expires_at"].timestamp(),
-                        "state": result["state"],
-                    }
-                return None
-
-        except Exception as e:
-            logger.error(f"Failed to get authorization code: {e}")
-            return None
 
     async def consume_authorization_code(self, code: str) -> Optional[Dict[str, Any]]:
         """Atomically fetch and delete an unexpired authorization code.
@@ -584,78 +450,6 @@ class StorageService:
         except Exception as e:
             logger.error(f"Failed to update authorization code: {e}")
             return False
-
-    async def delete_authorization_code(self, code: str) -> bool:
-        """Delete an authorization code."""
-        try:
-            if not self.pool:
-                return False
-
-            async with self.pool.acquire() as conn:
-                result = await conn.execute(
-                    """
-                    DELETE FROM oauth_authorization_codes WHERE code = $1
-                """,
-                    code,
-                )
-                return result != "DELETE 0"
-
-        except Exception as e:
-            logger.error(f"Failed to delete authorization code: {e}")
-            return False
-
-    async def store_access_token(self, token: str, token_data: Dict[str, Any]) -> bool:
-        """Store an access token."""
-        try:
-            if not self.pool:
-                return False
-
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO oauth_access_tokens
-                    (token, client_id, scope, expires_at)
-                    VALUES ($1, $2, $3, $4)
-                """,
-                    token,
-                    token_data["client_id"],
-                    token_data.get("scope"),
-                    datetime.fromtimestamp(token_data["expires_at"], tz=timezone.utc),
-                )
-                return True
-
-        except Exception as e:
-            logger.error(f"Failed to store access token: {e}")
-            return False
-
-    async def get_access_token(self, token: str) -> Optional[Dict[str, Any]]:
-        """Get access token data."""
-        try:
-            if not self.pool:
-                return None
-
-            async with self.pool.acquire() as conn:
-                result = await conn.fetchrow(
-                    """
-                    SELECT token, client_id, scope, token_type, expires_at
-                    FROM oauth_access_tokens
-                    WHERE token = $1
-                """,
-                    token,
-                )
-
-                if result:
-                    return {
-                        "client_id": result["client_id"],
-                        "scope": result["scope"],
-                        "token_type": result["token_type"],
-                        "expires_at": result["expires_at"].timestamp(),
-                    }
-                return None
-
-        except Exception as e:
-            logger.error(f"Failed to get access token: {e}")
-            return None
 
     async def delete_access_token(self, token: str) -> bool:
         """Delete an access token."""
@@ -747,6 +541,55 @@ class StorageService:
         except Exception as e:
             logger.error(f"Failed to get refresh token: {e}")
             return None
+
+    async def rotate_refresh_token(
+        self, old_token: str, new_token: str, token_data: Dict[str, Any]
+    ) -> bool:
+        """Atomically consume ``old_token`` and store ``new_token``.
+
+        Runs in a single transaction so a concurrent refresh cannot leave
+        an unreturned ``new_token`` live in the database: if ``old_token``
+        was already consumed, ``new_token`` is never inserted.
+        """
+        try:
+            if not self.pool:
+                return False
+
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    if old_token != new_token:
+                        deleted = await conn.execute(
+                            "DELETE FROM oauth_refresh_tokens WHERE token = $1",
+                            old_token,
+                        )
+                        if deleted == "DELETE 0":
+                            return False
+                    await conn.execute(
+                        """
+                        INSERT INTO oauth_refresh_tokens
+                        (token, client_id, access_token, scope, expires_at, idp_refresh_token)
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT (token) DO UPDATE SET
+                            client_id = EXCLUDED.client_id,
+                            access_token = EXCLUDED.access_token,
+                            scope = EXCLUDED.scope,
+                            expires_at = EXCLUDED.expires_at,
+                            idp_refresh_token = EXCLUDED.idp_refresh_token
+                    """,
+                        new_token,
+                        token_data["client_id"],
+                        token_data.get("access_token"),
+                        token_data.get("scope"),
+                        datetime.fromtimestamp(
+                            token_data["expires_at"], tz=timezone.utc
+                        ),
+                        token_data.get("idp_refresh_token"),
+                    )
+                    return True
+
+        except Exception as e:
+            logger.error(f"Failed to rotate refresh token: {e}")
+            return False
 
     async def delete_refresh_token(self, token: str) -> bool:
         """Delete a refresh token."""

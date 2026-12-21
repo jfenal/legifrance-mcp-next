@@ -483,20 +483,9 @@ class TestRefreshTokenManagement:
 
     @pytest.mark.asyncio
     async def test_rotate_refresh_token(self):
-        """Rotation stores the new token first, then deletes the old one."""
-        calls = []
-
-        async def fake_store(token, data):
-            calls.append(("store", token))
-            return True
-
-        async def fake_delete(token):
-            calls.append(("delete", token))
-            return True
-
+        """Rotation delegates atomically to storage.rotate_refresh_token."""
         mock_storage = AsyncMock()
-        mock_storage.store_refresh_token.side_effect = fake_store
-        mock_storage.delete_refresh_token.side_effect = fake_delete
+        mock_storage.rotate_refresh_token.return_value = True
 
         service = OAuthService(mock_storage)
         result = await service.rotate_refresh_token(
@@ -504,15 +493,19 @@ class TestRefreshTokenManagement:
         )
 
         assert result is True
-        # Order matters: if storing the replacement failed, the old token
-        # must still be usable, so the delete only happens after a success.
-        assert calls == [("store", "new_token"), ("delete", "old_token")]
+        mock_storage.rotate_refresh_token.assert_awaited_once()
+        args = mock_storage.rotate_refresh_token.call_args[0]
+        assert args[0] == "old_token"
+        assert args[1] == "new_token"
+        assert args[2]["client_id"] == "client123"
+        assert args[2]["scope"] == "read"
+        assert args[2]["idp_refresh_token"] == "new_token"
 
     @pytest.mark.asyncio
     async def test_rotate_refresh_token_same_token(self):
-        """When the IdP does not rotate, the row is refreshed in place."""
+        """When the IdP does not rotate, storage.rotate_refresh_token handles it."""
         mock_storage = AsyncMock()
-        mock_storage.store_refresh_token.return_value = True
+        mock_storage.rotate_refresh_token.return_value = True
 
         service = OAuthService(mock_storage)
         result = await service.rotate_refresh_token(
@@ -520,29 +513,13 @@ class TestRefreshTokenManagement:
         )
 
         assert result is True
-        mock_storage.store_refresh_token.assert_called_once()
-        mock_storage.delete_refresh_token.assert_not_called()
+        mock_storage.rotate_refresh_token.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_rotate_refresh_token_store_failure(self):
-        """If storing the replacement fails, the old token is kept."""
+    async def test_rotate_refresh_token_failure_or_already_consumed(self):
+        """A False return from storage.rotate_refresh_token propagates."""
         mock_storage = AsyncMock()
-        mock_storage.store_refresh_token.return_value = False
-
-        service = OAuthService(mock_storage)
-        result = await service.rotate_refresh_token(
-            "old_token", "client123", "new_token"
-        )
-
-        assert result is False
-        mock_storage.delete_refresh_token.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_rotate_refresh_token_already_consumed(self):
-        """The delete result gates rotation: a lost race returns False."""
-        mock_storage = AsyncMock()
-        mock_storage.store_refresh_token.return_value = True
-        mock_storage.delete_refresh_token.return_value = False
+        mock_storage.rotate_refresh_token.return_value = False
 
         service = OAuthService(mock_storage)
         result = await service.rotate_refresh_token(

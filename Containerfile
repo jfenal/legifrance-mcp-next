@@ -11,10 +11,9 @@ WORKDIR /app
 # --------------------------------------------------------------------------------------------------
 
 USER root
-COPY pyproject.toml /app/pyproject.toml
+COPY pyproject.toml uv.lock /app/
 RUN pip install uv \
-    && uv venv \
-    && uv pip install -r pyproject.toml
+    && uv sync --locked --no-dev --no-install-project
 ENV VIRTUAL_ENV=/app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 USER default

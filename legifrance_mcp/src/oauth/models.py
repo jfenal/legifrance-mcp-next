@@ -48,17 +48,6 @@ class RefreshTokenRequest(TokenRequestBase):
     scope: Optional[str] = Field(None, description="Optional scope for token refresh")
 
 
-class ClientCredentialsTokenRequest(TokenRequestBase):
-    """Request model for client_credentials grant type."""
-
-    grant_type: str = Field(
-        "client_credentials", description="Must be 'client_credentials'"
-    )
-    scope: Optional[str] = Field(
-        None, description="Optional scope for client credentials flow"
-    )
-
-
 class ClientRegistrationRequest(BaseModel):
     """Request model for OAuth client registration."""
 

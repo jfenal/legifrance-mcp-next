@@ -130,15 +130,6 @@ def _configure_root_handlers(
 # --- Public API ---
 
 
-def force_reconfigure_all_loggers(
-    log_level: str = "INFO", *, log_file: Optional[Union[str, Path]] = None
-) -> None:
-    """Force logger reconfiguration, even if already initialized."""
-    global _LOGGING_CONFIGURED
-    _LOGGING_CONFIGURED = False
-    get_python_logger(log_level, log_file=log_file)
-
-
 def setup_logging(
     log_level: str = "INFO", *, log_file: Optional[Union[str, Path]] = None
 ) -> structlog.BoundLogger:
@@ -204,7 +195,6 @@ def get_python_logger(
     if not _LOGGING_CONFIGURED:
         return setup_logging(log_level, log_file=log_file)
 
-    _configure_third_party_loggers(log_level)
     return structlog.get_logger()
 
 

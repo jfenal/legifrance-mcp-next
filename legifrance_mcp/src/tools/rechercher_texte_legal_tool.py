@@ -73,6 +73,12 @@ async def rechercher_dans_texte_legal(
                 "search ne peut pas être vide.",
                 "Fournir des mots-clés, ou omettre search pour chercher par text_id uniquement.",
             )
+        if text_id is not None and not text_id.strip():
+            return err(
+                "rechercher_dans_texte_legal",
+                "text_id ne peut pas être vide.",
+                "Fournir un numéro de texte (ex: '78-17'), ou omettre text_id pour chercher par mots-clés uniquement.",
+            )
         if search is None and text_id is None:
             return err(
                 "rechercher_dans_texte_legal",
